@@ -1,0 +1,33 @@
+[package]
+name = "stronghold-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "stronghold_ffi"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[features]
+default = []
+test-kdf = []
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+stronghold-core.workspace = true
+stronghold-crypto.workspace = true
+stronghold-store.workspace = true
+zeroize.workspace = true
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"

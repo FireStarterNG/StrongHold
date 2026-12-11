@@ -1,0 +1,1116 @@
+//! `stronghold-ffi`: Panic-isolated C-ABI (iOS Swift) and UTF-16 JNI (Android Kotlin) leaf crate.
+//! Vault master keys (`VMK`) and per-item `DEK`s never cross FFI; hardware-unwrapped 32-byte
+//! enclave secrets cross transiently as base64 fields during provisioning/unlock and are zeroized
+//! immediately after key derivation.
+
+pub mod dispatch;
+pub mod jni_bridge;
+
+use core::ffi::{CStr, c_char};
+use std::ffi::CString;
+use stronghold_store::STREAM_CHUNK_PLAIN_MAX;
+use zeroize::Zeroize as _;
+
+pub use dispatch::{
+    current_wipe_epoch, dispatch_global_json, dispatch_on_engine, dispatch_read_item_chunk,
+    dispatch_stream_write_chunk, zeroize_global_engine,
+};
+
+fn into_zeroized_raw_cstring(mut reply: String) -> *mut c_char {
+    let mut cleaned = Vec::with_capacity(reply.len() + 1);
+    for &b in reply.as_bytes() {
+        if b != 0 {
+            cleaned.push(b);
+        }
+    }
+    reply.zeroize();
+    match CString::new(cleaned) {
+        Ok(cstr) => CString::into_raw(cstr),
+        Err(err) => {
+            let mut bytes = err.into_vec();
+            bytes.zeroize();
+            core::ptr::null_mut()
+        }
+    }
+}
+
+/// C-ABI entrypoint for iOS Swift (`stronghold_dispatch_json`).
+/// Returns a newly allocated NUL-terminated UTF-8 JSON string that the caller MUST free
+/// via [`stronghold_free_string`].
+///
+/// # Safety
+/// `request_utf8` must be either null or a valid NUL-terminated UTF-8 C string pointer.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stronghold_dispatch_json(request_utf8: *const c_char) -> *mut c_char {
+    let res = std::panic::catch_unwind(|| {
+        if request_utf8.is_null() {
+            return "{\"ok\":false,\"error\":\"null_c_request\"}".to_owned();
+        }
+        // SAFETY: Caller provides a valid NUL-terminated C string for the duration of the call.
+        // Strict UTF-8 check on C-ABI input (rejecting malformed UTF-8 losslessly rather than mangling passphrases).
+        let Ok(req_str) = (unsafe { CStr::from_ptr(request_utf8) }).to_str() else {
+            return "{\"ok\":false,\"error\":\"invalid_utf8_c_request\"}".to_owned();
+        };
+        dispatch_global_json(req_str.to_owned())
+    });
+    let reply = res.unwrap_or_else(|_| "{\"ok\":false,\"error\":\"ffi_panic_caught\"}".to_owned());
+    into_zeroized_raw_cstring(reply)
+}
+
+/// C-ABI synchronous `< 10 ms` RAM wipe (`stronghold_zeroize_now`) for iOS lock / background hooks.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn stronghold_zeroize_now() {
+    let _ = std::panic::catch_unwind(zeroize_global_engine);
+}
+
+/// Zeroizes and frees a C string returned by [`stronghold_dispatch_json`] or [`stronghold_stream_write_chunk`].
+///
+/// # Safety
+/// `ptr` must be either null or a pointer returned once by [`stronghold_dispatch_json`] or [`stronghold_stream_write_chunk`].
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stronghold_free_string(ptr: *mut c_char) {
+    if ptr.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: Reclaims ownership of `CString::into_raw` allocation and zeroizes contents before drop.
+        let cstr = unsafe { CString::from_raw(ptr) };
+        let mut bytes = cstr.into_bytes();
+        bytes.zeroize();
+    });
+}
+
+/// C-ABI binary streaming chunk write (`stronghold_stream_write_chunk`) for iOS Swift (`0` Base64).
+/// Returns a newly allocated NUL-terminated UTF-8 JSON string that the caller MUST free
+/// via [`stronghold_free_string`].
+///
+/// # Safety
+/// `stream_id_utf8` must be null or a valid NUL-terminated UTF-8 C string; if `data_len > 0`,
+/// `data` must point to `data_len` readable bytes for the duration of the call.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stronghold_stream_write_chunk(
+    stream_id_utf8: *const c_char,
+    data: *const u8,
+    data_len: usize,
+) -> *mut c_char {
+    let res = std::panic::catch_unwind(|| {
+        if stream_id_utf8.is_null() {
+            return "{\"ok\":false,\"error\":\"null_c_stream_id\"}".to_owned();
+        }
+        if data_len > 0 && data.is_null() {
+            return "{\"ok\":false,\"error\":\"null_c_chunk_data\"}".to_owned();
+        }
+        if data_len > STREAM_CHUNK_PLAIN_MAX {
+            return "{\"ok\":false,\"error\":\"chunk_exceeds_4mib_stream_max\"}".to_owned();
+        }
+        // SAFETY: `stream_id_utf8` validated non-null NUL-terminated string.
+        let Ok(sid_str) = (unsafe { CStr::from_ptr(stream_id_utf8) }).to_str() else {
+            return "{\"ok\":false,\"error\":\"invalid_utf8_c_request\"}".to_owned();
+        };
+        let slice = if data_len == 0 {
+            &[][..]
+        } else {
+            // SAFETY: `data` validated non-null for `data_len > 0`.
+            unsafe { core::slice::from_raw_parts(data, data_len) }
+        };
+        dispatch_stream_write_chunk(sid_str.to_owned(), slice)
+    });
+    let reply = res.unwrap_or_else(|_| "{\"ok\":false,\"error\":\"ffi_panic_caught\"}".to_owned());
+    into_zeroized_raw_cstring(reply)
+}
+
+/// C-ABI binary chunk read (`stronghold_read_item_chunk`) for iOS Swift (`0` Base64).
+///
+/// Writes a newly allocated buffer into `*out_buf` and its byte length into `*out_len`,
+/// returning `0` on success (with `*out_buf = NULL, *out_len = 0` for a `0`-byte chunk)
+/// or `-1` on error. Non-null `*out_buf` MUST be zeroized and freed via [`stronghold_free_buffer`].
+///
+/// # Safety
+/// `item_id_utf8` must be null or a valid NUL-terminated UTF-8 C string; `out_buf` and `out_len`
+/// must be valid writable pointers when non-null.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stronghold_read_item_chunk(
+    item_id_utf8: *const c_char,
+    chunk_index: u32,
+    out_buf: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    let res = std::panic::catch_unwind(|| {
+        if out_buf.is_null() || out_len.is_null() {
+            return -1;
+        }
+        // SAFETY: `out_buf` and `out_len` validated non-null.
+        unsafe {
+            *out_buf = core::ptr::null_mut();
+            *out_len = 0;
+        }
+        if item_id_utf8.is_null() {
+            return -1;
+        }
+        // SAFETY: `item_id_utf8` validated non-null NUL-terminated C string.
+        let Ok(id_str) = (unsafe { CStr::from_ptr(item_id_utf8) }).to_str() else {
+            return -1;
+        };
+        let Ok(idx) = usize::try_from(chunk_index) else {
+            return -1;
+        };
+        match dispatch_read_item_chunk(id_str.to_owned(), idx) {
+            Ok(plain) => {
+                if plain.is_empty() {
+                    return 0;
+                }
+                let boxed: Box<[u8]> = plain.to_vec().into_boxed_slice();
+                drop(plain);
+                let len = boxed.len();
+                let raw_slice = Box::into_raw(boxed);
+                // SAFETY: `out_buf` and `out_len` are valid non-null output pointers.
+                unsafe {
+                    *out_len = len;
+                    *out_buf = raw_slice.cast::<u8>();
+                }
+                0
+            }
+            Err(_) => -1,
+        }
+    });
+    res.unwrap_or(-1)
+}
+
+/// Zeroizes and frees a binary chunk buffer returned by [`stronghold_read_item_chunk`].
+///
+/// # Safety
+/// If `ptr` is non-null and `len > 0`, `(ptr, len)` must match an allocation returned once by
+/// [`stronghold_read_item_chunk`].
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stronghold_free_buffer(ptr: *mut u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: Reclaims exact-capacity `Box<[u8]>` from `Box::into_raw` and zeroizes before drop.
+        let mut boxed: Box<[u8]> =
+            unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, len)) };
+        boxed.zeroize();
+    });
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, unsafe_code)]
+mod tests {
+    use super::*;
+    use crate::dispatch::{
+        arm_injected_panic_under_lock, dispatch_on_engine_with_policy, set_mid_unlock_kdf_hook,
+    };
+    use crate::jni_bridge::{
+        JNI_EXCEPTION_CHECK_SLOT, Java_org_stronghold_vault_StrongHoldBridge_dispatchJson,
+        Java_org_stronghold_vault_StrongHoldBridge_readItemChunkBytes,
+        Java_org_stronghold_vault_StrongHoldBridge_streamWriteChunk,
+        Java_org_stronghold_vault_StrongHoldBridge_zeroizeNow,
+    };
+    use core::ffi::c_void;
+    use std::ffi::CString;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, PoisonError};
+    use stronghold_core::{StrongHoldEngine, b64_decode, b64_encode};
+
+    /// Serializes unit tests touching the process-global `ENGINE` singleton.
+    static GLOBAL_FFI_TEST_LOCK: Mutex<()> = Mutex::new(());
+    static MOCK_JNI_PENDING_EXCEPTION: AtomicBool = AtomicBool::new(false);
+    static MOCK_JNI_NEW_STRING_CALLED_UNDER_EXC: AtomicBool = AtomicBool::new(false);
+
+    // Mock UTF-16 `JNINativeInterface_` vtable implementing slots 163 (`NewString`),
+    // 164 (`GetStringLength`), 220 (`GetStringRegion`), and 228 (`ExceptionCheck`).
+    unsafe extern "system" fn mock_jni_new_string(
+        _env: *mut *const *const c_void,
+        unicode: *const u16,
+        len: i32,
+    ) -> *mut c_void {
+        if MOCK_JNI_PENDING_EXCEPTION.load(Ordering::SeqCst) {
+            MOCK_JNI_NEW_STRING_CALLED_UNDER_EXC.store(true, Ordering::SeqCst);
+            return core::ptr::null_mut();
+        }
+        let count = usize::try_from(len).unwrap_or(0);
+        let slice = if count == 0 {
+            &[][..]
+        } else {
+            unsafe { core::slice::from_raw_parts(unicode, count) }
+        };
+        Box::into_raw(Box::new(slice.to_vec())).cast::<c_void>()
+    }
+
+    unsafe extern "system" fn mock_jni_exception_check(_env: *mut *const *const c_void) -> u8 {
+        u8::from(MOCK_JNI_PENDING_EXCEPTION.load(Ordering::SeqCst))
+    }
+
+    unsafe extern "system" fn mock_jni_get_string_length(
+        _env: *mut *const *const c_void,
+        jstr: *mut c_void,
+    ) -> i32 {
+        let units = unsafe { &*jstr.cast::<Vec<u16>>() };
+        i32::try_from(units.len()).unwrap_or(0)
+    }
+
+    unsafe extern "system" fn mock_jni_get_string_region(
+        _env: *mut *const *const c_void,
+        jstr: *mut c_void,
+        start: i32,
+        len: i32,
+        buf: *mut u16,
+    ) {
+        let units = unsafe { &*jstr.cast::<Vec<u16>>() };
+        let s = usize::try_from(start).unwrap_or(0);
+        let n = usize::try_from(len).unwrap_or(0);
+        let dst = unsafe { core::slice::from_raw_parts_mut(buf, n) };
+        dst.copy_from_slice(&units[s..s + n]);
+    }
+
+    unsafe extern "system" fn mock_jni_get_array_length(
+        _env: *mut *const *const c_void,
+        jarr: *mut c_void,
+    ) -> i32 {
+        let bytes = unsafe { &*jarr.cast::<Vec<u8>>() };
+        i32::try_from(bytes.len()).unwrap_or(0)
+    }
+
+    unsafe extern "system" fn mock_jni_new_byte_array(
+        _env: *mut *const *const c_void,
+        len: i32,
+    ) -> *mut c_void {
+        let count = usize::try_from(len).unwrap_or(0);
+        Box::into_raw(Box::new(vec![0u8; count])).cast::<c_void>()
+    }
+
+    unsafe extern "system" fn mock_jni_get_byte_array_region(
+        _env: *mut *const *const c_void,
+        jarr: *mut c_void,
+        start: i32,
+        len: i32,
+        buf: *mut u8,
+    ) {
+        let bytes = unsafe { &*jarr.cast::<Vec<u8>>() };
+        let s = usize::try_from(start).unwrap_or(0);
+        let n = usize::try_from(len).unwrap_or(0);
+        let dst = unsafe { core::slice::from_raw_parts_mut(buf, n) };
+        dst.copy_from_slice(&bytes[s..s + n]);
+    }
+
+    unsafe extern "system" fn mock_jni_set_byte_array_region(
+        _env: *mut *const *const c_void,
+        jarr: *mut c_void,
+        start: i32,
+        len: i32,
+        buf: *const u8,
+    ) {
+        let bytes = unsafe { &mut *jarr.cast::<Vec<u8>>() };
+        let s = usize::try_from(start).unwrap_or(0);
+        let n = usize::try_from(len).unwrap_or(0);
+        let src = unsafe { core::slice::from_raw_parts(buf, n) };
+        bytes[s..s + n].copy_from_slice(src);
+    }
+
+    struct MockJniHarness {
+        _vtable: Box<[*const c_void; 230]>,
+        vtable_ptr: *const *const c_void,
+    }
+
+    impl MockJniHarness {
+        fn new() -> Self {
+            let mut table = Box::new([core::ptr::null::<c_void>(); 230]);
+            table[163] = mock_jni_new_string as *const c_void;
+            table[164] = mock_jni_get_string_length as *const c_void;
+            table[171] = mock_jni_get_array_length as *const c_void;
+            table[176] = mock_jni_new_byte_array as *const c_void;
+            table[200] = mock_jni_get_byte_array_region as *const c_void;
+            table[208] = mock_jni_set_byte_array_region as *const c_void;
+            table[220] = mock_jni_get_string_region as *const c_void;
+            table[JNI_EXCEPTION_CHECK_SLOT] = mock_jni_exception_check as *const c_void;
+            let vtable_ptr = table.as_ptr();
+            Self {
+                _vtable: table,
+                vtable_ptr,
+            }
+        }
+
+        fn env_ptr(&mut self) -> *mut c_void {
+            (&raw mut self.vtable_ptr).cast::<c_void>()
+        }
+
+        fn dispatch_utf16_units(&mut self, units: Vec<u16>) -> String {
+            let env = self.env_ptr();
+            let req_jstr = Box::into_raw(Box::new(units)).cast::<c_void>();
+            let out_jstr = unsafe {
+                Java_org_stronghold_vault_StrongHoldBridge_dispatchJson(
+                    env,
+                    core::ptr::null_mut(),
+                    req_jstr,
+                )
+            };
+            let _ = unsafe { Box::from_raw(req_jstr.cast::<Vec<u16>>()) };
+            assert!(!out_jstr.is_null());
+            let out_units = unsafe { Box::from_raw(out_jstr.cast::<Vec<u16>>()) };
+            String::from_utf16(&out_units).unwrap()
+        }
+
+        fn dispatch_json_val(&mut self, val: &serde_json::Value) -> serde_json::Value {
+            let raw = self.dispatch_utf16_units(val.to_string().encode_utf16().collect());
+            serde_json::from_str(&raw).unwrap()
+        }
+
+        fn stream_write_chunk(
+            &mut self,
+            stream_id: &str,
+            backing_buf: Vec<u8>,
+            used_len: i32,
+        ) -> serde_json::Value {
+            let env = self.env_ptr();
+            let sid_units: Vec<u16> = stream_id.encode_utf16().collect();
+            let sid_jstr = Box::into_raw(Box::new(sid_units)).cast::<c_void>();
+            let arr_jbytes = Box::into_raw(Box::new(backing_buf)).cast::<c_void>();
+            let out_jstr = unsafe {
+                Java_org_stronghold_vault_StrongHoldBridge_streamWriteChunk(
+                    env,
+                    core::ptr::null_mut(),
+                    sid_jstr,
+                    arr_jbytes,
+                    used_len,
+                )
+            };
+            let _ = unsafe { Box::from_raw(sid_jstr.cast::<Vec<u16>>()) };
+            let _ = unsafe { Box::from_raw(arr_jbytes.cast::<Vec<u8>>()) };
+            assert!(!out_jstr.is_null());
+            let out_units = unsafe { Box::from_raw(out_jstr.cast::<Vec<u16>>()) };
+            serde_json::from_str(&String::from_utf16(&out_units).unwrap()).unwrap()
+        }
+
+        fn read_item_chunk_bytes(&mut self, item_id: &str, chunk_index: i32) -> Option<Vec<u8>> {
+            let env = self.env_ptr();
+            let id_units: Vec<u16> = item_id.encode_utf16().collect();
+            let id_jstr = Box::into_raw(Box::new(id_units)).cast::<c_void>();
+            let out_jarr = unsafe {
+                Java_org_stronghold_vault_StrongHoldBridge_readItemChunkBytes(
+                    env,
+                    core::ptr::null_mut(),
+                    id_jstr,
+                    chunk_index,
+                )
+            };
+            let _ = unsafe { Box::from_raw(id_jstr.cast::<Vec<u16>>()) };
+            if out_jarr.is_null() {
+                None
+            } else {
+                Some(*unsafe { Box::from_raw(out_jarr.cast::<Vec<u8>>()) })
+            }
+        }
+    }
+
+    fn call_c_abi(json: String) -> serde_json::Value {
+        let c_in = CString::new(json).unwrap();
+        let raw_out = unsafe { stronghold_dispatch_json(c_in.as_ptr()) };
+        assert!(!raw_out.is_null());
+        let out_str = unsafe { CStr::from_ptr(raw_out) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { stronghold_free_string(raw_out) };
+        serde_json::from_str(&out_str).unwrap()
+    }
+
+    #[test]
+    fn c_abi_json_provision_crud_biometric_duress_and_zeroize_roundtrip() {
+        let _serial = GLOBAL_FFI_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let tmp =
+            std::env::temp_dir().join(format!("stronghold_ffi_test_cabi_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let init = call_c_abi(
+            serde_json::json!({
+                "cmd": "init_storage",
+                "storage_root": tmp.to_string_lossy()
+            })
+            .to_string(),
+        );
+        assert_eq!(init["ok"], true);
+        assert_eq!(init["status"]["initialized"], false);
+
+        let k0 = b64_encode(&[0x11; 32]);
+        let k1 = b64_encode(&[0x22; 32]);
+        let bio = b64_encode(&[0x33; 32]);
+
+        let prov = call_c_abi(
+            serde_json::json!({
+                "cmd": "provision",
+                "primary_passphrase": "alpha-whistleblower-secret",
+                "duress_passphrase": "000000",
+                "arm_biometric_duress": true,
+                "seed_sample_decoy": true,
+                "hw_k0_b64": k0,
+                "hw_k1_b64": k1,
+                "bio_hw_b64": bio,
+                "fast_test_kdf": true
+            })
+            .to_string(),
+        );
+        assert_eq!(prov["ok"], true);
+        assert_eq!(prov["status"]["unlocked"], true);
+
+        let put = call_c_abi(
+            serde_json::json!({
+                "cmd": "put_item",
+                "kind": "note",
+                "title": "Court Evidence #1",
+                "subtitle": "Confidential",
+                "tags": ["field", "case"],
+                "payload_b64": b64_encode(b"Secret investigative ledger")
+            })
+            .to_string(),
+        );
+        assert_eq!(put["ok"], true);
+
+        stronghold_zeroize_now();
+        let locked_st = call_c_abi(r#"{"cmd":"status"}"#.to_owned());
+        assert_eq!(locked_st["status"]["unlocked"], false);
+
+        // Trigger Any-Biometric Honey-Trap Duress over C-ABI (2-phase silicon-first with hw_k0/hw_k1 + op_id)!
+        let duress = call_c_abi(
+            serde_json::json!({
+                "cmd": "trigger_biometric_duress",
+                "bio_hw_b64": bio,
+                "hw_k0_b64": k0,
+                "hw_k1_b64": k1
+            })
+            .to_string(),
+        );
+        assert_eq!(duress["ok"], true);
+        assert_eq!(duress["duress_pending"], true);
+        assert_eq!(duress["status"]["unlocked"], false);
+        assert_eq!(
+            duress["hardware_directive"]["action"],
+            "rotate_alias_to_chaff"
+        );
+        let op_id = duress["hardware_directive"]["op_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let confirmed = call_c_abi(
+            serde_json::json!({
+                "cmd": "confirm_duress_shred",
+                "op_id": op_id
+            })
+            .to_string(),
+        );
+        assert_eq!(confirmed["ok"], true);
+        assert_eq!(confirmed["duress_pending"], false);
+        assert_eq!(confirmed["status"]["unlocked"], true);
+        assert_eq!(confirmed["status"]["item_count"], 3); // Decoy items!
+
+        stronghold_zeroize_now();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn jni_utf16_vtable_emoji_passphrase_and_unicode_payload_roundtrip() {
+        let _serial = GLOBAL_FFI_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let tmp =
+            std::env::temp_dir().join(format!("stronghold_ffi_jni_emoji_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mut jni = MockJniHarness::new();
+        let k0 = b64_encode(&[0x51; 32]);
+        let k1 = b64_encode(&[0x62; 32]);
+
+        let init = jni.dispatch_json_val(&serde_json::json!({
+            "cmd": "init_storage",
+            "storage_root": tmp.to_string_lossy()
+        }));
+        assert_eq!(init["ok"], true);
+
+        // Provision through real UTF-16 JNI vtable with non-BMP emoji passphrase!
+        let prov = jni.dispatch_json_val(&serde_json::json!({
+            "cmd": "provision",
+            "primary_passphrase": "pässwörd🔑🔥",
+            "arm_biometric_duress": false,
+            "seed_sample_decoy": false,
+            "hw_k0_b64": k0,
+            "hw_k1_b64": k1,
+            "fast_test_kdf": true
+        }));
+        assert_eq!(prov["ok"], true);
+        assert_eq!(prov["status"]["unlocked"], true);
+
+        // Save an item with emoji in title, subtitle, tags, and payload
+        let put = jni.dispatch_json_val(&serde_json::json!({
+            "cmd": "put_item",
+            "kind": "note",
+            "title": "Journal 🗝️🚀 — Café",
+            "subtitle": "UTF-16 Lossless 🛡️",
+            "tags": ["🔑", "field"],
+            "payload_b64": b64_encode("Confidential emoji note 🔥🗝️".as_bytes())
+        }));
+        assert_eq!(put["ok"], true);
+        let item_id = put["item"]["id"].as_str().unwrap().to_owned();
+
+        let env = jni.env_ptr();
+        unsafe {
+            Java_org_stronghold_vault_StrongHoldBridge_zeroizeNow(env, core::ptr::null_mut())
+        };
+
+        // A distinct emoji passphrase of identical UTF-16 length MUST FAIL (proving zero U+FFFD collapse!)
+        let wrong_emoji = jni.dispatch_json_val(&serde_json::json!({
+            "cmd": "unlock_passphrase",
+            "passphrase": "pässwörd😀😀",
+            "hw_k0_b64": k0,
+            "hw_k1_b64": k1
+        }));
+        assert_eq!(wrong_emoji["ok"], false);
+
+        // Exact emoji passphrase unlocks and matches iOS UTF-8 key derivation!
+        let right_emoji = jni.dispatch_json_val(&serde_json::json!({
+            "cmd": "unlock_passphrase",
+            "passphrase": "pässwörd🔑🔥",
+            "hw_k0_b64": k0,
+            "hw_k1_b64": k1
+        }));
+        assert_eq!(right_emoji["ok"], true);
+        assert_eq!(right_emoji["status"]["unlocked"], true);
+
+        let fetched = jni.dispatch_json_val(&serde_json::json!({
+            "cmd": "get_item",
+            "id": item_id
+        }));
+        assert_eq!(fetched["ok"], true);
+        assert_eq!(fetched["item"]["title"], "Journal 🗝️🚀 — Café");
+        assert_eq!(fetched["item"]["subtitle"], "UTF-16 Lossless 🛡️");
+        let body = b64_decode(fetched["payload_b64"].as_str().unwrap()).unwrap();
+        assert_eq!(body, "Confidential emoji note 🔥🗝️".as_bytes());
+
+        stronghold_zeroize_now();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn jni_utf16_vtable_rejects_lone_surrogate_and_null_inputs() {
+        let _serial = GLOBAL_FFI_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut jni = MockJniHarness::new();
+
+        // Unpaired high surrogate 0xD83D inside `{"\uD83D"}` -> rejected strictly without lossy replacement
+        let lone_surrogate = vec![0x007B, 0x0022, 0xD83D, 0x0022, 0x007D];
+        let resp_raw = jni.dispatch_utf16_units(lone_surrogate);
+        let resp: serde_json::Value = serde_json::from_str(&resp_raw).unwrap();
+        assert_eq!(resp["ok"], false);
+        assert_eq!(resp["error"], "invalid_utf16_jni_request");
+
+        // Null jstring pointer -> rejected cleanly with `null_jni_request`
+        let env = jni.env_ptr();
+        let out_null = unsafe {
+            Java_org_stronghold_vault_StrongHoldBridge_dispatchJson(
+                env,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        };
+        assert!(!out_null.is_null());
+        let out_units = unsafe { Box::from_raw(out_null.cast::<Vec<u16>>()) };
+        let null_resp: serde_json::Value =
+            serde_json::from_str(&String::from_utf16(&out_units).unwrap()).unwrap();
+        assert_eq!(null_resp["ok"], false);
+        assert_eq!(null_resp["error"], "null_jni_request");
+    }
+
+    #[test]
+    fn panic_isolation_and_poisoned_mutex_recovery_in_debug_and_release() {
+        let _serial = GLOBAL_FFI_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let tmp = std::env::temp_dir().join(format!(
+            "stronghold_ffi_panic_isolation_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mut jni = MockJniHarness::new();
+        let init = call_c_abi(
+            serde_json::json!({
+                "cmd": "init_storage",
+                "storage_root": tmp.to_string_lossy()
+            })
+            .to_string(),
+        );
+        assert_eq!(init["ok"], true);
+
+        // 1. Arm panic while holding `global_engine().lock()` -> tests `catch_unwind` across C-ABI
+        //    in BOTH debug (`cargo test`) and `--release` (`cargo test --release`, `panic = "unwind"`),
+        //    AND poisons the global engine mutex!
+        arm_injected_panic_under_lock();
+        let caught_c = call_c_abi(r#"{"cmd":"status"}"#.to_owned());
+        assert_eq!(caught_c["ok"], false);
+        assert_eq!(caught_c["error"], "ffi_panic_caught");
+
+        // 2. Subsequent dispatch detects poisoned mutex, zeroizes engine, calls `clear_poison()`,
+        //    and returns `engine_reset_after_panic`.
+        let reset_resp = call_c_abi(r#"{"cmd":"status"}"#.to_owned());
+        assert_eq!(reset_resp["ok"], false);
+        assert_eq!(reset_resp["error"], "engine_reset_after_panic");
+
+        // 3. Engine is now unpoisoned and operational again!
+        let healthy = call_c_abi(r#"{"cmd":"status"}"#.to_owned());
+        assert_eq!(healthy["ok"], true);
+
+        // 4. Repeat across the JNI boundary AND verify `zeroize_global_engine()` directly recovers
+        //    and wipes a poisoned mutex without skipping the wipe!
+        arm_injected_panic_under_lock();
+        let caught_jni = jni.dispatch_json_val(&serde_json::json!({ "cmd": "status" }));
+        assert_eq!(caught_jni["ok"], false);
+        assert_eq!(caught_jni["error"], "ffi_panic_caught");
+
+        let epoch_before = current_wipe_epoch();
+        zeroize_global_engine();
+        assert_eq!(current_wipe_epoch(), epoch_before + 1);
+
+        let healthy_after_wipe = jni.dispatch_json_val(&serde_json::json!({ "cmd": "status" }));
+        assert_eq!(healthy_after_wipe["ok"], true);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn jni_pending_exception_and_stale_worker_epoch_do_not_clobber_newer_session() {
+        let _serial = GLOBAL_FFI_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let tmp = std::env::temp_dir().join(format!(
+            "stronghold_ffi_exc_and_stale_epoch_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Simulate pending ART exception (slot 228 returns true):
+        //    JNI entrypoints must return NULL immediately and NEVER call `NewString`!
+        let mut jni = MockJniHarness::new();
+        MOCK_JNI_NEW_STRING_CALLED_UNDER_EXC.store(false, Ordering::SeqCst);
+        MOCK_JNI_PENDING_EXCEPTION.store(true, Ordering::SeqCst);
+
+        let env = jni.env_ptr();
+        let req_units: Vec<u16> = r#"{"cmd":"status"}"#.encode_utf16().collect();
+        let req_jstr = Box::into_raw(Box::new(req_units)).cast::<c_void>();
+        let arr_jbytes = Box::into_raw(Box::new(vec![1u8, 2, 3, 4])).cast::<c_void>();
+
+        let out_dispatch = unsafe {
+            Java_org_stronghold_vault_StrongHoldBridge_dispatchJson(
+                env,
+                core::ptr::null_mut(),
+                req_jstr,
+            )
+        };
+        let out_stream = unsafe {
+            Java_org_stronghold_vault_StrongHoldBridge_streamWriteChunk(
+                env,
+                core::ptr::null_mut(),
+                req_jstr,
+                arr_jbytes,
+                4,
+            )
+        };
+        let out_chunk = unsafe {
+            Java_org_stronghold_vault_StrongHoldBridge_readItemChunkBytes(
+                env,
+                core::ptr::null_mut(),
+                req_jstr,
+                0,
+            )
+        };
+        MOCK_JNI_PENDING_EXCEPTION.store(false, Ordering::SeqCst);
+        let _ = unsafe { Box::from_raw(req_jstr.cast::<Vec<u16>>()) };
+        let _ = unsafe { Box::from_raw(arr_jbytes.cast::<Vec<u8>>()) };
+
+        assert!(out_dispatch.is_null());
+        assert!(out_stream.is_null());
+        assert!(out_chunk.is_null());
+        assert!(
+            !MOCK_JNI_NEW_STRING_CALLED_UNDER_EXC.load(Ordering::SeqCst),
+            "NewString must never be invoked while an ART exception is pending"
+        );
+
+        // 2. Stale-worker wipe hazard regression (`GPT H3`):
+        //    Suppose Worker A enters `UnlockPassphrase` at `epoch_0`, then mid-KDF:
+        //      (a) `zeroize_global_engine()` increments `WIPE_EPOCH` to `epoch_1`, AND
+        //      (b) a newer `UnlockPassphrase` installs a brand-new unlocked session!
+        //    When stale Worker A resumes after KDF, it MUST fail with `zeroized_during_unlock`
+        //    WITHOUT wiping the newly installed session!
+        let k0 = b64_encode(&[0x91; 32]);
+        let k1 = b64_encode(&[0x92; 32]);
+        assert_eq!(
+            call_c_abi(
+                serde_json::json!({
+                    "cmd": "init_storage",
+                    "storage_root": tmp.to_string_lossy(),
+                    "hw_k0_b64": k0,
+                    "hw_k1_b64": k1
+                })
+                .to_string()
+            )["ok"],
+            true
+        );
+        assert_eq!(
+            call_c_abi(
+                serde_json::json!({
+                    "cmd": "provision",
+                    "primary_passphrase": "stale-worker-fence-pass",
+                    "hw_k0_b64": k0,
+                    "hw_k1_b64": k1,
+                    "fast_test_kdf": true
+                })
+                .to_string()
+            )["ok"],
+            true
+        );
+        // Verify `cmd: "lock"` also increments `WIPE_EPOCH`
+        let ep_pre_lock = current_wipe_epoch();
+        assert_eq!(call_c_abi(r#"{"cmd":"lock"}"#.to_owned())["ok"], true);
+        assert_eq!(current_wipe_epoch(), ep_pre_lock + 1);
+
+        let k0_clone = k0.clone();
+        let k1_clone = k1.clone();
+        set_mid_unlock_kdf_hook(move || {
+            std::thread::spawn(move || {
+                zeroize_global_engine();
+                let newer_unlock = call_c_abi(
+                    serde_json::json!({
+                        "cmd": "unlock_passphrase",
+                        "passphrase": "stale-worker-fence-pass",
+                        "hw_k0_b64": k0_clone,
+                        "hw_k1_b64": k1_clone
+                    })
+                    .to_string(),
+                );
+                assert_eq!(newer_unlock["ok"], true);
+                assert_eq!(newer_unlock["status"]["unlocked"], true);
+            })
+            .join()
+            .unwrap();
+        });
+
+        let stale_unlock = call_c_abi(
+            serde_json::json!({
+                "cmd": "unlock_passphrase",
+                "passphrase": "stale-worker-fence-pass",
+                "hw_k0_b64": k0,
+                "hw_k1_b64": k1
+            })
+            .to_string(),
+        );
+        assert_eq!(stale_unlock["ok"], false);
+        assert_eq!(stale_unlock["error"], "zeroized_during_unlock");
+
+        // The newer session installed during `epoch_1` MUST remain unlocked!
+        let surviving_st = call_c_abi(r#"{"cmd":"status"}"#.to_owned());
+        assert_eq!(surviving_st["ok"], true);
+        assert_eq!(
+            surviving_st["status"]["unlocked"], true,
+            "stale worker from older epoch must NEVER wipe a newer unlocked session!"
+        );
+
+        stronghold_zeroize_now();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wipe_epoch_fences_unlock_session_against_concurrent_zeroize_and_policy_blocks_test_kdf() {
+        let _serial = GLOBAL_FFI_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let tmp =
+            std::env::temp_dir().join(format!("stronghold_ffi_epoch_race_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Verify production policy flag rejects `fast_test_kdf: true`
+        let mut isolated_engine = StrongHoldEngine::new();
+        let _ = dispatch_on_engine_with_policy(
+            &mut isolated_engine,
+            serde_json::json!({
+                "cmd": "init_storage",
+                "storage_root": tmp.to_string_lossy()
+            })
+            .to_string(),
+            false,
+            None,
+        );
+        let rejected_raw = dispatch_on_engine_with_policy(
+            &mut isolated_engine,
+            serde_json::json!({
+                "cmd": "provision",
+                "primary_passphrase": "production-policy-check",
+                "hw_k0_b64": b64_encode(&[0x11; 32]),
+                "hw_k1_b64": b64_encode(&[0x22; 32]),
+                "fast_test_kdf": true
+            })
+            .to_string(),
+            false,
+            None,
+        );
+        let rejected_val: serde_json::Value = serde_json::from_str(&rejected_raw).unwrap();
+        assert_eq!(rejected_val["ok"], false);
+        assert_eq!(rejected_val["error"], "fast_test_kdf_disabled");
+
+        // Provision a real vault on the global engine, lock it, then simulate a concurrent USB-attach
+        // `zeroize_global_engine()` firing on a separate OS thread mid-unlock during Argon2id!
+        let k0 = b64_encode(&[0x71; 32]);
+        let k1 = b64_encode(&[0x82; 32]);
+        let _ = call_c_abi(
+            serde_json::json!({
+                "cmd": "init_storage",
+                "storage_root": tmp.to_string_lossy()
+            })
+            .to_string(),
+        );
+        let prov = call_c_abi(
+            serde_json::json!({
+                "cmd": "provision",
+                "primary_passphrase": "epoch-fenced-passphrase",
+                "hw_k0_b64": k0,
+                "hw_k1_b64": k1,
+                "fast_test_kdf": true
+            })
+            .to_string(),
+        );
+        assert_eq!(prov["ok"], true);
+        stronghold_zeroize_now();
+
+        set_mid_unlock_kdf_hook(|| {
+            std::thread::spawn(|| {
+                zeroize_global_engine();
+            })
+            .join()
+            .unwrap();
+        });
+
+        let raced_unlock = call_c_abi(
+            serde_json::json!({
+                "cmd": "unlock_passphrase",
+                "passphrase": "epoch-fenced-passphrase",
+                "hw_k0_b64": k0,
+                "hw_k1_b64": k1
+            })
+            .to_string(),
+        );
+        assert_eq!(raced_unlock["ok"], false);
+        assert_eq!(raced_unlock["error"], "zeroized_during_unlock");
+
+        // Confirm no unlocked session survived the mid-unlock zeroize signal!
+        let final_st = call_c_abi(r#"{"cmd":"status"}"#.to_owned());
+        assert_eq!(final_st["ok"], true);
+        assert_eq!(final_st["status"]["unlocked"], false);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn binary_jni_and_c_abi_multi_chunk_streaming_and_out_of_lock_integrity_verify() {
+        let _serial = GLOBAL_FFI_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let tmp = std::env::temp_dir().join(format!(
+            "stronghold_ffi_binary_stream_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mut jni = MockJniHarness::new();
+        let k0 = b64_encode(&[0x3A; 32]);
+        let k1 = b64_encode(&[0x4B; 32]);
+
+        assert_eq!(
+            jni.dispatch_json_val(&serde_json::json!({
+                "cmd": "init_storage",
+                "storage_root": tmp.to_string_lossy()
+            }))["ok"],
+            true
+        );
+        assert_eq!(
+            jni.dispatch_json_val(&serde_json::json!({
+                "cmd": "provision",
+                "primary_passphrase": "ffi-binary-stream-secret",
+                "hw_k0_b64": k0,
+                "hw_k1_b64": k1,
+                "fast_test_kdf": true
+            }))["ok"],
+            true
+        );
+
+        // 1. Stream a 6 MiB binary file over direct binary JNI (`streamWriteChunk` with partial reusable buffer lengths)
+        let payload_jni: Vec<u8> = (0..(6 * 1024 * 1024))
+            .map(|i| ((i * 19 + 7) % 253) as u8)
+            .collect();
+        let begin_jni = jni.dispatch_json_val(&serde_json::json!({
+            "cmd": "stream_put_begin",
+            "kind": "document",
+            "title": "JniStreamed6M.bin",
+            "subtitle": "Direct Binary JNI",
+            "tags": ["stream", "jni"],
+            "mime_type": "application/octet-stream"
+        }));
+        assert_eq!(begin_jni["ok"], true);
+        let sid_jni = begin_jni["stream_id"].as_str().unwrap().to_owned();
+
+        // Reusable 1 MiB backing buffer (including trailing partial slice with garbage tail past `used_len`)
+        let step = 1024 * 1024;
+        for (idx, slice) in payload_jni.chunks(step).enumerate() {
+            let mut reusable = vec![0xFFu8; step + 512];
+            reusable[..slice.len()].copy_from_slice(slice);
+            let wr =
+                jni.stream_write_chunk(&sid_jni, reusable, i32::try_from(slice.len()).unwrap());
+            assert_eq!(wr["ok"], true);
+            assert_eq!(wr["bytes_written"], ((idx + 1) * step) as u64);
+        }
+
+        // Verify out-of-bounds JNI length > backing array length is rejected cleanly without aborting stream
+        let bad_len = jni.stream_write_chunk(&sid_jni, vec![0u8; 16], 32);
+        assert_eq!(bad_len["ok"], false);
+        assert_eq!(bad_len["error"], "jni_chunk_length_out_of_bounds");
+
+        let fin_jni = jni.dispatch_json_val(&serde_json::json!({
+            "cmd": "stream_finish",
+            "stream_id": sid_jni
+        }));
+        assert_eq!(fin_jni["ok"], true);
+        let jni_item_id = fin_jni["item"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(fin_jni["item"]["size_bytes"], payload_jni.len() as u64);
+
+        let meta_jni = jni.dispatch_json_val(&serde_json::json!({
+            "cmd": "get_item_meta",
+            "id": jni_item_id
+        }));
+        assert_eq!(meta_jni["ok"], true);
+        assert_eq!(meta_jni["chunk_count"], 2); // 4 MiB + 2 MiB
+        let preview_bytes = b64_decode(meta_jni["preview_b64"].as_str().unwrap()).unwrap();
+        assert_eq!(preview_bytes, &payload_jni[..32_768]);
+
+        // Read back binary chunks via `readItemChunkBytes` (zero Base64!)
+        let c0 = jni.read_item_chunk_bytes(&jni_item_id, 0).unwrap();
+        let c1 = jni.read_item_chunk_bytes(&jni_item_id, 1).unwrap();
+        assert!(jni.read_item_chunk_bytes(&jni_item_id, 2).is_none());
+        assert_eq!(c0.len(), 4 * 1024 * 1024);
+        assert_eq!(c1.len(), 2 * 1024 * 1024);
+        assert_eq!([c0, c1].concat(), payload_jni);
+
+        // Run out-of-lock `verify_item_integrity` command
+        let verify_jni = jni.dispatch_json_val(&serde_json::json!({
+            "cmd": "verify_item_integrity",
+            "id": jni_item_id
+        }));
+        assert_eq!(verify_jni["ok"], true);
+        assert_eq!(verify_jni["chunk_count"], 2);
+        let blake_hex = verify_jni["blake3_hex"].as_str().unwrap();
+        assert_eq!(blake_hex.len(), 64);
+
+        // 2. Lock vault, stream a 5 MiB Locked Quick-Drop v2 file via C-ABI `stronghold_stream_write_chunk`,
+        //    unlock Primary, and read chunks back via C-ABI `stronghold_read_item_chunk` + `stronghold_free_buffer`!
+        stronghold_zeroize_now();
+        let qbegin = call_c_abi(
+            serde_json::json!({
+                "cmd": "quick_drop_stream_begin",
+                "kind": "document",
+                "title": "IosQuickDrop5M.mov",
+                "subtitle": "C-ABI Binary Stream",
+                "tags": ["ios", "quick-drop"],
+                "mime_type": "video/quicktime"
+            })
+            .to_string(),
+        );
+        assert_eq!(qbegin["ok"], true);
+        let qsid_c = CString::new(qbegin["stream_id"].as_str().unwrap()).unwrap();
+
+        let payload_c: Vec<u8> = (0..(5 * 1024 * 1024))
+            .map(|i| ((i * 43 + 11) % 249) as u8)
+            .collect();
+        for part in payload_c.chunks(1024 * 1024) {
+            let raw_resp = unsafe {
+                stronghold_stream_write_chunk(qsid_c.as_ptr(), part.as_ptr(), part.len())
+            };
+            assert!(!raw_resp.is_null());
+            let resp_str = unsafe { CStr::from_ptr(raw_resp) }
+                .to_str()
+                .unwrap()
+                .to_owned();
+            unsafe { stronghold_free_string(raw_resp) };
+            let val: serde_json::Value = serde_json::from_str(&resp_str).unwrap();
+            assert_eq!(val["ok"], true);
+        }
+
+        let qfin = call_c_abi(
+            serde_json::json!({
+                "cmd": "stream_finish",
+                "stream_id": qbegin["stream_id"]
+            })
+            .to_string(),
+        );
+        assert_eq!(qfin["ok"], true);
+
+        let unlocked = call_c_abi(
+            serde_json::json!({
+                "cmd": "unlock_passphrase",
+                "passphrase": "ffi-binary-stream-secret",
+                "hw_k0_b64": k0,
+                "hw_k1_b64": k1
+            })
+            .to_string(),
+        );
+        assert_eq!(unlocked["ok"], true);
+
+        let listed = call_c_abi(r#"{"cmd":"list_items","query":"IosQuickDrop5M"}"#.to_owned());
+        assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+        let ios_item_id = listed["items"][0]["id"].as_str().unwrap().to_owned();
+        let ios_id_c = CString::new(ios_item_id).unwrap();
+
+        let mut c_assembled = Vec::with_capacity(payload_c.len());
+        for cidx in 0..2u32 {
+            let mut out_ptr: *mut u8 = core::ptr::null_mut();
+            let mut out_len: usize = 0;
+            let rc = unsafe {
+                stronghold_read_item_chunk(
+                    ios_id_c.as_ptr(),
+                    cidx,
+                    &raw mut out_ptr,
+                    &raw mut out_len,
+                )
+            };
+            assert_eq!(rc, 0);
+            assert!(!out_ptr.is_null());
+            let slice = unsafe { core::slice::from_raw_parts(out_ptr, out_len) };
+            c_assembled.extend_from_slice(slice);
+            unsafe { stronghold_free_buffer(out_ptr, out_len) };
+        }
+        assert_eq!(c_assembled, payload_c);
+
+        // Out-of-range chunk returns -1 with null buffer
+        let mut bad_ptr: *mut u8 = core::ptr::null_mut();
+        let mut bad_len: usize = 0;
+        let bad_rc = unsafe {
+            stronghold_read_item_chunk(ios_id_c.as_ptr(), 2, &raw mut bad_ptr, &raw mut bad_len)
+        };
+        assert_eq!(bad_rc, -1);
+        assert!(bad_ptr.is_null());
+        assert_eq!(bad_len, 0);
+
+        stronghold_zeroize_now();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

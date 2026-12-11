@@ -1,0 +1,265 @@
+name: Release Binaries (APK, IPA & Lean 4 Verification)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  minimum-rust:
+    name: MSRV Check (Rust 1.88.0)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify workspace compiles under declared MSRV 1.88.0
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal
+          cargo +1.88.0 check --locked --workspace --all-targets
+
+  rust-and-lean4-verify:
+    name: Rust Workspace (Debug + Release Unwind) & Lean 4 Kernel Audit
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain from rust-toolchain.toml
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          components: clippy, rustfmt
+
+      - name: Install Elan & Lean 4 (4.36.0)
+        run: |
+          curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Run unified verification gate (fmt, clippy, debug+release tests, clean-room, Lean Audit.lean)
+        env:
+          CLEAN_ROOM_DENYLIST: ${{ secrets.CLEAN_ROOM_DENYLIST }}
+        run: ./scripts/verify.sh
+
+      - name: Upload generated VERIFY_STATUS.md
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-status
+          path: VERIFY_STATUS.md
+
+  android-apk:
+    name: Android Signed Release APK (16 KiB Page-Aligned)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK 36 & NDK 27.0.12077973
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android Platform 36, Build-Tools 36.0.0, and NDK 27.0.12077973
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.0.12077973"
+          test -f "$ANDROID_HOME/ndk/27.0.12077973/source.properties"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
+
+      - name: Install pinned Rust toolchain & Android targets
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Install pinned cargo-ndk 4.1.2
+        run: cargo install cargo-ndk --version 4.1.2 --locked
+
+      - name: Prepare Release Signing Keystore (fail closed on tags)
+        env:
+          JKS_B64: ${{ secrets.STRONGHOLD_RELEASE_JKS_B64 }}
+          KS_PASS: ${{ secrets.STRONGHOLD_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.STRONGHOLD_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.STRONGHOLD_KEY_PASSWORD }}
+        run: |
+          umask 077
+          mkdir -p .signing dist
+          if [[ -n "$JKS_B64" ]]; then
+            : "${KS_PASS:?Missing STRONGHOLD_KEYSTORE_PASSWORD}"
+            : "${KEY_ALIAS:?Missing STRONGHOLD_KEY_ALIAS}"
+            : "${KEY_PASS:?Missing STRONGHOLD_KEY_PASSWORD}"
+            printf '%s' "$JKS_B64" | base64 -d > .signing/stronghold-release.jks
+            {
+              echo "STRONGHOLD_KEYSTORE_PATH=$PWD/.signing/stronghold-release.jks"
+              echo "STRONGHOLD_KEYSTORE_PASSWORD=$KS_PASS"
+              echo "STRONGHOLD_KEY_ALIAS=$KEY_ALIAS"
+              echo "STRONGHOLD_KEY_PASSWORD=$KEY_PASS"
+              echo "CHECK_RELEASE_CERT=1"
+            } >> "$GITHUB_ENV"
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "::error::Release signing secrets missing on tag $GITHUB_REF; refusing to mint a throwaway signing identity."
+            exit 1
+          else
+            EPH="$(openssl rand -hex 24)"
+            echo "::add-mask::$EPH"
+            keytool -genkeypair \
+              -keystore .signing/stronghold-release.jks \
+              -storetype PKCS12 \
+              -keyalg RSA -keysize 4096 -validity 2 \
+              -alias ci-ephemeral \
+              -storepass "$EPH" \
+              -keypass "$EPH" \
+              -dname "CN=CI Ephemeral Test Build (Not For Release)"
+            {
+              echo "STRONGHOLD_KEYSTORE_PATH=$PWD/.signing/stronghold-release.jks"
+              echo "STRONGHOLD_KEYSTORE_PASSWORD=$EPH"
+              echo "STRONGHOLD_KEY_ALIAS=ci-ephemeral"
+              echo "STRONGHOLD_KEY_PASSWORD=$EPH"
+              echo "CHECK_RELEASE_CERT=0"
+            } >> "$GITHUB_ENV"
+          fi
+
+      - name: Build Signed Release APK
+        run: |
+          cd mobile/android
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Audit APK (16 KiB ELF PT_LOAD, zipalign -P 16, exact 3-permission allowlist, cert pin, clean-room)
+        env:
+          CLEAN_ROOM_DENYLIST: ${{ secrets.CLEAN_ROOM_DENYLIST }}
+        run: |
+          APK_SRC="mobile/android/app/build/outputs/apk/release/app-release.apk"
+          cp "$APK_SRC" dist/stronghold-v0.2.1.apk
+          (cd dist && sha256sum stronghold-v0.2.1.apk > stronghold-v0.2.1.apk.sha256)
+          ./scripts/check-apk.sh dist/stronghold-v0.2.1.apk
+          ./scripts/check-clean-room.sh
+
+      - name: Upload Android Release APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stronghold-v0.2.1-android-apk
+          path: |
+            dist/stronghold-v0.2.1.apk
+            dist/stronghold-v0.2.1.apk.sha256
+
+  ios-ipa:
+    name: iOS Sideloadable IPA (Xcode 16 / macos-15)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 16
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.2.app || sudo xcode-select -s /Applications/Xcode.app
+          xcodebuild -version
+
+      - name: Install pinned Rust toolchain & iOS targets
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Cross-Compile stronghold-ffi Static Libraries (iPhoneOS & Simulator)
+        run: |
+          SEP=$(printf '\x1f')
+          FLAGS="--remap-path-prefix=${PWD}=/stronghold${SEP}--remap-path-prefix=${HOME}/.cargo=/cargo${SEP}--remap-path-prefix=${HOME}/.rustup=/rustup"
+          CARGO_ENCODED_RUSTFLAGS="$FLAGS" \
+            cargo rustc --release --locked -p stronghold-ffi --target aarch64-apple-ios --crate-type staticlib
+          CARGO_ENCODED_RUSTFLAGS="$FLAGS" \
+            cargo rustc --release --locked -p stronghold-ffi --target aarch64-apple-ios-sim --crate-type staticlib
+
+          mkdir -p dist/ios/iphoneos dist/ios/iphonesimulator
+          cp target/aarch64-apple-ios/release/libstronghold_ffi.a dist/ios/libstronghold_ffi.a
+          cp target/aarch64-apple-ios/release/libstronghold_ffi.a dist/ios/iphoneos/libstronghold_ffi.a
+          cp target/aarch64-apple-ios-sim/release/libstronghold_ffi.a dist/ios/iphonesimulator/libstronghold_ffi.a
+          cp mobile/ios/Sources/CStrongHoldFfi/include/stronghold_ffi.h dist/ios/stronghold_ffi.h
+          python3 scripts/audit-native.py dist/ios/libstronghold_ffi.a dist/ios/iphoneos/libstronghold_ffi.a dist/ios/iphonesimulator/libstronghold_ffi.a
+
+      - name: Generate Xcode Project & Build StrongHold-v0.2.1.ipa (AltStore / SideStore / Sideloadly)
+        run: |
+          cd mobile/ios
+          xcodegen generate
+
+          xcodebuild \
+            -project StrongHold.xcodeproj \
+            -scheme StrongHold \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/StrongHold.app"
+          python3 ../../scripts/audit-native.py "$APP_PATH/StrongHold"
+          codesign --force --deep --sign - "$APP_PATH"
+
+          rm -rf build/Payload
+          mkdir -p build/Payload ../../dist
+          cp -R "$APP_PATH" build/Payload/StrongHold.app
+          (cd build && { ditto -c -k --sequesterRsrc --keepParent Payload ../../../dist/StrongHold-v0.2.1.ipa || zip -qry ../../../dist/StrongHold-v0.2.1.ipa Payload; })
+          (cd ../../dist && shasum -a 256 StrongHold-v0.2.1.ipa > StrongHold-v0.2.1.ipa.sha256)
+
+      - name: Verify iOS Simulator Build Compiles Cleanly
+        run: |
+          cd mobile/ios
+          xcodebuild \
+            -project StrongHold.xcodeproj \
+            -scheme StrongHold \
+            -configuration Release \
+            -sdk iphonesimulator \
+            -arch arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Upload iOS Release IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: StrongHold-v0.2.1-ios-ipa
+          path: |
+            dist/StrongHold-v0.2.1.ipa
+            dist/StrongHold-v0.2.1.ipa.sha256
+
+  publish-github-release:
+    name: Attach Binaries to Tagged Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [minimum-rust, rust-and-lean4-verify, android-apk, ios-ipa]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download Android APK
+        uses: actions/download-artifact@v4
+        with:
+          name: stronghold-v0.2.1-android-apk
+          path: release-assets
+
+      - name: Download iOS IPA
+        uses: actions/download-artifact@v4
+        with:
+          name: StrongHold-v0.2.1-ios-ipa
+          path: release-assets
+
+      - name: Publish Release Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*

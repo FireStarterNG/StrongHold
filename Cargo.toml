@@ -1,0 +1,58 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/stronghold-crypto",
+  "crates/stronghold-store",
+  "crates/stronghold-core",
+  "crates/stronghold-ffi",
+]
+
+[workspace.package]
+version = "0.2.1"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+
+[profile.release]
+overflow-checks = true
+# FFI entrypoints rely on std::panic::catch_unwind across C-ABI and JNI boundaries.
+panic = "unwind"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[workspace.dependencies]
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+blake3 = { version = "1.8", default-features = false, features = ["pure", "std"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+ed25519-dalek = { version = "3.0", default-features = false, features = ["alloc", "zeroize"] }
+fips203 = { version = "0.5", default-features = false, features = ["ml-kem-768"] }
+fips204 = { version = "0.5", default-features = false, features = ["ml-dsa-65"] }
+getrandom = "0.4"
+hkdf = "0.13"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+subtle = "2.6"
+thiserror = "2.0"
+x25519-dalek = { version = "3.0", default-features = false, features = [
+  "precomputed-tables",
+  "static_secrets",
+  "zeroize",
+] }
+zeroize = { version = "1.8", features = ["derive"] }
+
+stronghold-crypto = { path = "crates/stronghold-crypto", version = "0.2.1" }
+stronghold-store = { path = "crates/stronghold-store", version = "0.2.1" }
+stronghold-core = { path = "crates/stronghold-core", version = "0.2.1" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"

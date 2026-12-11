@@ -1,0 +1,320 @@
+package org.stronghold.vault
+
+import android.os.Bundle
+import android.view.MotionEvent
+import android.view.WindowManager
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
+import org.stronghold.vault.ui.NoPersonalizedLearningImeScope
+import org.stronghold.vault.ui.ProvisioningScreen
+import org.stronghold.vault.ui.StrongHoldTheme
+import org.stronghold.vault.ui.UnlockScreen
+import org.stronghold.vault.ui.VaultHomeScreen
+
+class MainActivity : FragmentActivity() {
+
+    private val viewModel: StrongHoldViewModel by viewModels()
+    private lateinit var forensicLifecycle: CounterForensicLifecycle
+    private var pendingImportPassphrase: String? = null
+
+    private val importPhotoLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        forensicLifecycle.endSystemDocumentPickerFlow()
+        if (uri != null) {
+            viewModel.importMediaFromUri(uri, VaultItemKind.PHOTO)
+        }
+    }
+
+    private val importDocumentLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        forensicLifecycle.endSystemDocumentPickerFlow()
+        if (uri != null) {
+            viewModel.importMediaFromUri(uri, VaultItemKind.DOCUMENT)
+        }
+    }
+
+    private val quickDropPhotoLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        forensicLifecycle.endSystemDocumentPickerFlow()
+        if (uri != null) {
+            viewModel.submitQuickDropUri(uri, asPhoto = true)
+        }
+    }
+
+    private val quickDropFileLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        forensicLifecycle.endSystemDocumentPickerFlow()
+        if (uri != null) {
+            viewModel.submitQuickDropUri(uri, asPhoto = false)
+        }
+    }
+
+    private val saveShvaultLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        forensicLifecycle.endSystemDocumentPickerFlow()
+        if (uri != null) {
+            viewModel.writePendingExportToUri(uri)
+        }
+    }
+
+    private val saveDecryptedFileLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("*/*")
+    ) { uri ->
+        forensicLifecycle.endSystemDocumentPickerFlow()
+        if (uri != null) {
+            viewModel.exportItemStreamingToUri(uri)
+        } else {
+            viewModel.cancelPendingStreamExport()
+        }
+    }
+
+    private val openShvaultLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        forensicLifecycle.endSystemDocumentPickerFlow()
+        val pass = pendingImportPassphrase
+        pendingImportPassphrase = null
+        if (uri != null) {
+            viewModel.importShvaultFromUri(uri, pass)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        // COUNTER-FORENSIC INVARIANT: Block OS app-switcher snapshots, screenshots,
+        // and screen recordings BEFORE inflating any UI content.
+        window.setFlags(
+            WindowManager.LayoutParams.FLAG_SECURE,
+            WindowManager.LayoutParams.FLAG_SECURE
+        )
+        super.onCreate(savedInstanceState)
+
+        forensicLifecycle = CounterForensicLifecycle(
+            context = this,
+            onZeroized = {
+                runOnUiThread {
+                    viewModel.lockAndZeroizeImmediate()
+                }
+            }
+        )
+        forensicLifecycle.start()
+
+        setContent {
+            StrongHoldTheme {
+                NoPersonalizedLearningImeScope {
+                    Surface(
+                        modifier = Modifier.fillMaxSize(),
+                        color = MaterialTheme.colorScheme.background
+                    ) {
+                    val state by viewModel.uiState.collectAsState()
+                    val transferActive = state.transferLabel != null
+                    LaunchedEffect(transferActive) {
+                        forensicLifecycle.setTransferActive(transferActive)
+                        if (transferActive) {
+                            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        } else {
+                            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        }
+                    }
+
+                    when {
+                        !state.ready -> {
+                            Box(
+                                modifier = Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CircularProgressIndicator()
+                            }
+                        }
+                        !state.status.initialized -> {
+                            ProvisioningScreen(
+                                siliconTier = state.siliconTier,
+                                busy = state.busy,
+                                errorMessage = state.errorMessage,
+                                onProvision = { primary, duress, armBio, seedDecoy ->
+                                    viewModel.provisionVault(primary, duress, armBio, seedDecoy)
+                                }
+                            )
+                        }
+                        !state.status.unlocked -> {
+                            UnlockScreen(
+                                siliconTier = state.siliconTier,
+                                biometricTrapArmed = state.biometricTrapArmed,
+                                quickDropAvailable = state.status.quickDropAvailable,
+                                busy = state.busy,
+                                transferProgress = state.transferProgress,
+                                transferLabel = state.transferLabel,
+                                transientMessage = state.transientMessage,
+                                errorMessage = state.errorMessage,
+                                onUnlockPassphrase = { pass ->
+                                    viewModel.unlockWithPassphrase(pass)
+                                },
+                                onRequestBiometricPrompt = {
+                                    launchExplicitBiometricHoneyTrapPrompt()
+                                },
+                                onQuickDropNote = { title, body, tags ->
+                                    viewModel.submitQuickDropNote(title, body, tags)
+                                },
+                                onQuickDropPickPhoto = {
+                                    forensicLifecycle.beginSystemDocumentPickerFlow()
+                                    quickDropPhotoLauncher.launch(arrayOf("image/*"))
+                                },
+                                onQuickDropPickFile = {
+                                    forensicLifecycle.beginSystemDocumentPickerFlow()
+                                    quickDropFileLauncher.launch(arrayOf("*/*"))
+                                }
+                            )
+                        }
+                        else -> {
+                            VaultHomeScreen(
+                                state = state,
+                                onLockNow = {
+                                    forensicLifecycle.triggerImmediateZeroize("manual_lock")
+                                },
+                                onSearchAndFilter = { q, cat ->
+                                    viewModel.updateSearchAndFilter(q, cat)
+                                },
+                                onOpenItem = { id ->
+                                    viewModel.openItemDetail(id)
+                                },
+                                onCloseDetail = {
+                                    viewModel.closeItemDetail()
+                                },
+                                onSaveNote = { id, title, sub, tags, body ->
+                                    viewModel.saveNote(id, title, sub, tags, body)
+                                },
+                                onSaveCredential = { id, title, tags, cred ->
+                                    viewModel.saveCredential(id, title, tags, cred)
+                                },
+                                onPickPhotoToImport = {
+                                    forensicLifecycle.beginSystemDocumentPickerFlow()
+                                    importPhotoLauncher.launch(arrayOf("image/*"))
+                                },
+                                onPickDocumentToImport = {
+                                    forensicLifecycle.beginSystemDocumentPickerFlow()
+                                    importDocumentLauncher.launch(arrayOf("*/*"))
+                                },
+                                onDeleteItem = { id ->
+                                    viewModel.deleteItem(id)
+                                },
+                                onSelectPdfPage = { pageIdx ->
+                                    viewModel.selectPdfPage(pageIdx)
+                                },
+                                onVerifyLargeItemIntegrity = { itemId ->
+                                    viewModel.verifyActiveLargeFileIntegrity(itemId)
+                                },
+                                onStreamExportItem = { itemId, title ->
+                                    viewModel.requestStreamExportItem(itemId, title) { suggestedName ->
+                                        forensicLifecycle.beginSystemDocumentPickerFlow()
+                                        saveDecryptedFileLauncher.launch(suggestedName)
+                                    }
+                                },
+                                onCopySensitive = { label, secret ->
+                                    viewModel.copySensitiveSecretWithAutoClear(label, secret)
+                                },
+                                onCopyPublic = { label, value ->
+                                    viewModel.copyPublicValueToClipboard(label, value)
+                                },
+                                onExportShvault = { singleId, recipientPk, exportPass ->
+                                    viewModel.prepareShvaultExport(
+                                        singleItemId = singleId,
+                                        recipientPqPubkeyB64 = recipientPk,
+                                        exportPassphrase = exportPass,
+                                        onReadyToSaveDocument = { suggestedName ->
+                                            forensicLifecycle.beginSystemDocumentPickerFlow()
+                                            saveShvaultLauncher.launch(suggestedName)
+                                        }
+                                    )
+                                },
+                                onRequestImportShvaultFile = { exportPass ->
+                                    pendingImportPassphrase = exportPass
+                                    forensicLifecycle.beginSystemDocumentPickerFlow()
+                                    openShvaultLauncher.launch(arrayOf("*/*"))
+                                },
+                                onDismissMessages = {
+                                    viewModel.dismissMessages()
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
+        if (::forensicLifecycle.isInitialized) {
+            forensicLifecycle.recordUserInteraction()
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations) {
+            viewModel.scrubClipboardImmediate()
+        }
+        if (::forensicLifecycle.isInitialized) {
+            forensicLifecycle.onActivityStopped(isChangingConfigurations)
+        }
+    }
+
+    override fun onDestroy() {
+        if (::forensicLifecycle.isInitialized) {
+            forensicLifecycle.stop()
+        }
+        super.onDestroy()
+    }
+
+    /**
+     * Invokes Android's genuine OS `BiometricPrompt` ONLY when the user explicitly taps
+     * "Unlock with Biometrics". Any enrolled fingerprint or face match executes
+     * `trigger_biometric_duress` + `rotateAliasToChaff` and seamlessly opens the Decoy Vault.
+     */
+    private fun launchExplicitBiometricHoneyTrapPrompt() {
+        val executor = ContextCompat.getMainExecutor(this)
+        val prompt = BiometricPrompt(
+            this,
+            executor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    super.onAuthenticationSucceeded(result)
+                    viewModel.onBiometricHoneyTrapAuthenticated()
+                }
+            }
+        )
+
+        val promptInfo = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("Unlock StrongHold")
+            .setSubtitle("Authenticate to open your vault")
+            .setNegativeButtonText("Use Passphrase")
+            .setAllowedAuthenticators(
+                BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                    BiometricManager.Authenticators.BIOMETRIC_WEAK
+            )
+            .setConfirmationRequired(false)
+            .build()
+
+        prompt.authenticate(promptInfo)
+    }
+}

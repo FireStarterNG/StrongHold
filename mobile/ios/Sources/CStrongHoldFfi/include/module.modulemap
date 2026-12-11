@@ -1,0 +1,4 @@
+module CStrongHoldFfi {
+    header "stronghold_ffi.h"
+    export *
+}
