@@ -425,7 +425,7 @@ pub fn dispatch_global_json(mut raw_json: String) -> String {
                 return reset_msg;
             }
         };
-        let (expected_root, hdr, had_interrupted_duress) = match prep {
+        let (expected_root, hdr, had_interrupted_duress, expected_ticket) = match prep {
             Ok(t) => t,
             Err(e) => {
                 passphrase.zeroize();
@@ -460,7 +460,7 @@ pub fn dispatch_global_json(mut raw_json: String) -> String {
             Ok(mut guard) => {
                 if current_wipe_epoch() != epoch_before {
                     // Never call `guard.lock_and_zeroize()` here: `zeroize_global_engine` already
-                    // wiped the prior epoch, and a newer session may now be active (`GPT H3`).
+                    // wiped the prior epoch, and a newer session may now be active.
                     drop(unwrapped);
                     zeroize_opt_keys(&mut hw_secrets);
                     return serialize_response(&CommandResponse::err("zeroized_during_unlock"));
@@ -469,6 +469,7 @@ pub fn dispatch_global_json(mut raw_json: String) -> String {
                     &expected_root,
                     &expected_vid,
                     had_interrupted_duress,
+                    expected_ticket,
                     &hw_secrets,
                     unwrapped,
                 );
@@ -523,26 +524,35 @@ pub fn dispatch_global_json(mut raw_json: String) -> String {
 
         let verify_res =
             verify_prepared_item_blake3(&plan, || current_wipe_epoch() != epoch_before);
-        let summary = plan.summary.clone();
-        let chunk_count = plan.chunk_count();
-        let expected_owner_session_id = plan.owner_session_id;
-        drop(plan);
-
         let blake3_hex = match verify_res {
             Ok(hex) => hex,
-            Err(e) => return serialize_response(&CommandResponse::err(e.to_string())),
+            Err(e) => {
+                drop(plan);
+                return serialize_response(&CommandResponse::err(e.to_string()));
+            }
         };
 
         return match lock_global_engine_or_reset() {
             Ok(guard) => {
                 if current_wipe_epoch() != epoch_before {
+                    drop(plan);
                     return serialize_response(&CommandResponse::err("zeroized_during_verify"));
                 }
-                if guard.current_session_id() != Some(expected_owner_session_id) {
+                if guard.current_session_id() != Some(plan.owner_session_id) {
+                    drop(plan);
                     return serialize_response(&CommandResponse::err(
                         CoreError::VaultLocked.to_string(),
                     ));
                 }
+                if !guard.item_matches_verification_plan(&plan) {
+                    drop(plan);
+                    return serialize_response(&CommandResponse::err(
+                        "item_modified_during_verify",
+                    ));
+                }
+                let summary = plan.summary.clone();
+                let chunk_count = plan.chunk_count();
+                drop(plan);
                 match guard.status() {
                     Ok(st) if st.unlocked => {
                         let mut resp = CommandResponse::ok_status(st);
@@ -557,7 +567,10 @@ pub fn dispatch_global_json(mut raw_json: String) -> String {
                     Err(e) => serialize_response(&CommandResponse::err(e.to_string())),
                 }
             }
-            Err(reset_msg) => reset_msg,
+            Err(reset_msg) => {
+                drop(plan);
+                reset_msg
+            }
         };
     }
 
@@ -862,6 +875,12 @@ fn execute_command(
             Ok(resp)
         }
         CommandRequest::ConfirmDuressShred { mut op_id } => {
+            if op_id.as_deref().is_none_or(str::is_empty) {
+                if let Some(mut s) = op_id.take() {
+                    s.zeroize();
+                }
+                return Ok(CommandResponse::err("duress_op_id_required"));
+            }
             if !epoch_matches(expected_epoch) {
                 if let Some(mut s) = op_id.take() {
                     s.zeroize();
@@ -1054,16 +1073,21 @@ fn execute_command(
             id.zeroize();
             let plan = res?;
             let blake3_hex = verify_prepared_item_blake3(&plan, || !epoch_matches(expected_epoch))?;
-            let summary = plan.summary.clone();
-            let chunk_count = plan.chunk_count();
-            let owner_sid = plan.owner_session_id;
-            drop(plan);
             if !epoch_matches(expected_epoch) {
+                drop(plan);
                 return Ok(CommandResponse::err("zeroized_during_verify"));
             }
-            if engine.current_session_id() != Some(owner_sid) {
+            if engine.current_session_id() != Some(plan.owner_session_id) {
+                drop(plan);
                 return Err(CoreError::VaultLocked);
             }
+            if !engine.item_matches_verification_plan(&plan) {
+                drop(plan);
+                return Ok(CommandResponse::err("item_modified_during_verify"));
+            }
+            let summary = plan.summary.clone();
+            let chunk_count = plan.chunk_count();
+            drop(plan);
             let mut resp = CommandResponse::ok_status(engine.status()?);
             resp.item = Some(summary);
             resp.chunk_count = Some(chunk_count);

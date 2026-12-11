@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # Unified verification gate for local development, `.githooks/pre-commit` (`--fast`), and CI.
 # Usage: scripts/verify.sh [--fast] [--force]
-# - `--fast`: skips artifact/Lean packaging steps; skips duplicate back-to-back runs if `.git/.verified-tree`
-#   already matches the current working-tree hash.
+# - `--fast`: skips artifact/Lean packaging steps; if `.git/.verified-tree` matches the composite key
+#   from a prior FULL run (`tree + dist/* + denylist + toolchains`, computed via a throwaway
+#   `GIT_OBJECT_DIRECTORY` so `0` loose objects enter `.git/objects`), still runs `check-clean-room.sh`.
 # - `--force`: runs all applicable checks unconditionally (bypassing `.git/.verified-tree`).
-# - Full mode writes `VERIFY_STATUS.md` directly from real command exit codes and stamps `.git/.verified-tree`.
+# - Full mode fails closed on missing Lean/APK/iOS-lib checks unless explicitly listed in
+#   `VERIFY_ALLOW_NOT_RUN` (comma-separated: `lean,apk,ios-lib`), writes `VERIFY_STATUS.md` from real
+#   exit codes, and stamps `.git/.verified-tree` only when `pre_key == post_key`.
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
-
-export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}"
 
 fast_mode=0
 force_mode=0
@@ -24,31 +25,63 @@ for arg in "$@"; do
   esac
 done
 
-compute_working_tree_hash() {
+workspace_version="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Cargo.toml | head -n 1)"
+expected_apk="dist/stronghold-v${workspace_version}.apk"
+
+check_version_parity() {
+  local gradle_ver gradle_code ios_ver ios_code plist_ver plist_code
+  gradle_ver="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' mobile/android/app/build.gradle.kts | head -n 1)"
+  gradle_code="$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' mobile/android/app/build.gradle.kts | head -n 1)"
+  ios_ver="$(sed -nE 's/^[[:space:]]*MARKETING_VERSION:[[:space:]]*"?([^"[:space:]]+)"?.*/\1/p' mobile/ios/project.yml | head -n 1)"
+  ios_code="$(sed -nE 's/^[[:space:]]*CURRENT_PROJECT_VERSION:[[:space:]]*"?([0-9]+)"?.*/\1/p' mobile/ios/project.yml | head -n 1)"
+  plist_ver="$(awk '/<key>CFBundleShortVersionString<\/key>/{getline; gsub(/.*<string>|<\/string>.*/, ""); print; exit}' mobile/ios/Info.plist)"
+  plist_code="$(awk '/<key>CFBundleVersion<\/key>/{getline; gsub(/.*<string>|<\/string>.*/, ""); print; exit}' mobile/ios/Info.plist)"
+  if [[ -z "$workspace_version" || "$workspace_version" != "$gradle_ver" || "$workspace_version" != "$ios_ver" || "$workspace_version" != "$plist_ver" ]]; then
+    echo "version parity mismatch: Cargo.toml='$workspace_version', build.gradle.kts='$gradle_ver', project.yml='$ios_ver', Info.plist='$plist_ver'" >&2
+    return 1
+  fi
+  if [[ -z "$gradle_code" || "$gradle_code" != "$ios_code" || "$gradle_code" != "$plist_code" ]]; then
+    echo "build-number parity mismatch: build.gradle.kts='$gradle_code', project.yml='$ios_code', Info.plist='$plist_code'" >&2
+    return 1
+  fi
+  echo "version parity OK ($workspace_version / build $gradle_code)"
+}
+
+compute_verification_key() {
   [[ -d .git ]] || return 1
-  local tmp_idx
+  local tmp_idx tmp_objs tree_hash="" extras
   tmp_idx="$(mktemp)"
+  tmp_objs="$(mktemp -d)"
   if [[ -f .git/index ]]; then
     cp .git/index "$tmp_idx"
   else
     rm -f "$tmp_idx"
   fi
-  local tree_hash=""
-  if GIT_INDEX_FILE="$tmp_idx" git add -A >/dev/null 2>&1; then
-    tree_hash="$(GIT_INDEX_FILE="$tmp_idx" git write-tree 2>/dev/null || true)"
+  if GIT_INDEX_FILE="$tmp_idx" GIT_OBJECT_DIRECTORY="$tmp_objs" \
+     GIT_ALTERNATE_OBJECT_DIRECTORIES="$PWD/.git/objects" \
+     git add -A >/dev/null 2>&1; then
+    tree_hash="$(GIT_INDEX_FILE="$tmp_idx" GIT_OBJECT_DIRECTORY="$tmp_objs" \
+      GIT_ALTERNATE_OBJECT_DIRECTORIES="$PWD/.git/objects" \
+      git write-tree 2>/dev/null || true)"
   fi
-  rm -f "$tmp_idx"
+  rm -rf "$tmp_idx" "$tmp_objs"
   [[ -n "$tree_hash" ]] || return 1
-  printf '%s\n' "$tree_hash"
+  extras="$({
+    find dist -type f -print0 2>/dev/null | sort -z | xargs -0r sha256sum
+    sha256sum "${STRONGHOLD_DENYLIST:-$HOME/.config/stronghold/clean-room-denylist}" 2>/dev/null || true
+    rustc -V 2>/dev/null || true
+    lake --version 2>/dev/null || true
+  } | sha256sum | cut -c1-16)"
+  printf '%s+%s\n' "$tree_hash" "$extras"
 }
 
 stamp_file=".git/.verified-tree"
-pre_tree_hash="$(compute_working_tree_hash || true)"
-if [[ "$fast_mode" -eq 1 && "$force_mode" -eq 0 && -n "$pre_tree_hash" && -f "$stamp_file" ]]; then
-  recorded_hash="$(cat "$stamp_file" 2>/dev/null || true)"
-  if [[ "$recorded_hash" == "$pre_tree_hash" ]]; then
-    echo "verify.sh (--fast): working tree $pre_tree_hash already verified; skipping duplicate run."
-    exit 0
+pre_key="$(compute_verification_key || true)"
+if [[ "$fast_mode" -eq 1 && "$force_mode" -eq 0 && -n "$pre_key" && -f "$stamp_file" ]]; then
+  recorded_key="$(cat "$stamp_file" 2>/dev/null || true)"
+  if [[ "$recorded_key" == "$pre_key" ]] && git diff --quiet; then
+    echo "verify.sh (--fast): composite key $pre_key already verified; running clean-room check only."
+    exec scripts/check-clean-room.sh
   fi
 fi
 
@@ -73,39 +106,51 @@ skip_check() {
   rows+=("| $label | NOT RUN ($reason) |")
 }
 
+gated_skip() {
+  local key="$1" label="$2" reason="$3"
+  if [[ ",${VERIFY_ALLOW_NOT_RUN:-}," == *",$key,"* ]]; then
+    skip_check "$label" "$reason; allowed by VERIFY_ALLOW_NOT_RUN"
+  else
+    printf '\n== %s ==\nFAIL (missing required check: %s; set VERIFY_ALLOW_NOT_RUN=%s to opt out)\n' "$label" "$reason" "$key" >&2
+    rows+=("| $label | **FAIL** (missing: $reason) |")
+    overall_status=1
+  fi
+}
+
+run_check "version parity (Cargo / Android / iOS)" check_version_parity
 run_check "rustfmt" cargo fmt --all -- --check
 run_check "clippy (--locked -D warnings)" cargo clippy --workspace --all-targets --locked -- -D warnings
 run_check "cargo test (debug)" cargo test --workspace --locked
 run_check "cargo test (release, panic=unwind)" cargo test --workspace --locked --release
-run_check "ios swift/ffi static contract audit" python3 scripts/check-ios-static.py
+run_check "ios swift/ffi static contract audit" python3 -I -B scripts/check-ios-static.py
 run_check "clean-room & host-path hygiene" scripts/check-clean-room.sh
 
 if [[ "$fast_mode" -eq 0 ]]; then
   if command -v lake >/dev/null 2>&1; then
     run_check "lean4 build + Audit.lean (collectAxioms)" bash -c 'cd formal && lake build && lake env lean Audit.lean'
   else
-    skip_check "lean4 build + Audit.lean (collectAxioms)" "lake toolchain not installed on host"
+    gated_skip lean "lean4 build + Audit.lean (collectAxioms)" "lake toolchain not installed on host"
   fi
 
-  if [[ -f dist/stronghold-v0.2.1.apk && -n "${ANDROID_HOME:-}" ]]; then
-    run_check "android apk audit (16 KiB ELF, zipalign, perms, cert)" scripts/check-apk.sh dist/stronghold-v0.2.1.apk
+  if [[ -f "$expected_apk" && -n "${ANDROID_HOME:-}" ]]; then
+    run_check "android apk audit (16 KiB ELF, zipalign, perms, cert)" scripts/check-apk.sh "$expected_apk"
   else
-    skip_check "android apk audit (16 KiB ELF, zipalign, perms, cert)" "dist/stronghold-v0.2.1.apk or ANDROID_HOME not present"
+    gated_skip apk "android apk audit (16 KiB ELF, zipalign, perms, cert)" "$expected_apk or ANDROID_HOME not present"
   fi
 
   shopt -s nullglob
   ios_archives=(dist/ios/*.a dist/ios/*/*.a)
   shopt -u nullglob
   if [[ ${#ios_archives[@]} -gt 0 ]]; then
-    run_check "ios staticlib host-path audit" python3 scripts/audit-native.py "${ios_archives[@]}"
+    run_check "ios staticlib host-path audit" python3 -I -B scripts/audit-native.py "${ios_archives[@]}"
   else
-    skip_check "ios staticlib host-path audit" "dist/ios/*.a not present"
+    gated_skip ios-lib "ios staticlib host-path audit" "dist/ios/*.a not present"
   fi
 
   if [[ "$(uname -s)" == "Darwin" ]] && command -v xcodegen >/dev/null 2>&1 && command -v xcodebuild >/dev/null 2>&1; then
     run_check "macos xcode .ipa compilation" bash -c 'cd mobile/ios && xcodegen generate && xcodebuild -project StrongHold.xcodeproj -scheme StrongHold -configuration Release -sdk iphonesimulator -arch arm64 CODE_SIGNING_ALLOWED=NO build'
   else
-    skip_check "macos xcode .ipa compilation" "requires macOS + Xcode (executed in macos-15 CI job)"
+    skip_check "macos xcode .ipa compilation" "requires macOS + Xcode toolchain (not present on Linux host)"
   fi
 
   skip_check "physical device execution & forensic extraction" "requires physical Android/iOS hardware rig"
@@ -125,9 +170,11 @@ if [[ "$fast_mode" -eq 0 ]]; then
 fi
 
 if [[ "$overall_status" -eq 0 ]]; then
-  post_tree_hash="$(compute_working_tree_hash || true)"
-  if [[ -n "$post_tree_hash" && -d .git ]]; then
-    printf '%s\n' "$post_tree_hash" > "$stamp_file"
+  post_key="$(compute_verification_key || true)"
+  if [[ "$fast_mode" -eq 0 && -z "${VERIFY_ALLOW_NOT_RUN:-}" && -n "$post_key" && "$post_key" == "$pre_key" && -d .git ]]; then
+    printf '%s\n' "$post_key" > "$stamp_file"
+  elif [[ "$fast_mode" -eq 0 ]]; then
+    rm -f "$stamp_file" 2>/dev/null || true
   fi
 else
   rm -f "$stamp_file" 2>/dev/null || true

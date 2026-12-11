@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Audits a signed StrongHold Android release APK:
-# 1. `aapt2 dump badging` package/version summary (captured without SIGPIPE under `pipefail`).
+# 1. `aapt2 dump badging` package/version verification against `mobile/android/app/build.gradle.kts` (Single Source of Truth).
 # 2. `zipalign -c -P 16 4` (16 KiB uncompressed `.so` page alignment inside the ZIP).
 # 3. `scripts/audit-native.py` (`arm64-v8a` & `x86_64` presence, `ZIP_STORED`, ELF `PT_LOAD >= 0x4000`, 0 host paths).
 # 4. Exact 3-permission `aapt2` manifest allowlist with explicit `0` `INTERNET` check.
@@ -27,11 +27,26 @@ if [[ -z "${READELF:-}" && -x "$default_readelf" ]]; then
   export READELF="$default_readelf"
 fi
 
+gradle_file="mobile/android/app/build.gradle.kts"
+expected_vcode="$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' "$gradle_file" | head -n 1)"
+expected_vname="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$gradle_file" | head -n 1)"
+[[ -n "$expected_vcode" && -n "$expected_vname" ]] || {
+  echo "check-apk: unable to parse versionCode/versionName from $gradle_file" >&2
+  exit 1
+}
+
 badging_out="$("$bt/aapt2" dump badging "$apk")"
-printf '%s\n' "$badging_out" | sed -n '1p'
+package_line="${badging_out%%$'\n'*}"
+expected_prefix="package: name='org.stronghold.vault' versionCode='${expected_vcode}' versionName='${expected_vname}'"
+if [[ "$package_line" != "${expected_prefix}"* ]]; then
+  echo "check-apk: APK package/version mismatch! Expected prefix: ${expected_prefix}" >&2
+  echo "check-apk: Actual badging line: ${package_line}" >&2
+  exit 1
+fi
+printf '%s\n' "$package_line"
 
 "$bt/zipalign" -c -P 16 4 "$apk"
-python3 scripts/audit-native.py "$apk"
+python3 -I -B scripts/audit-native.py "$apk"
 
 raw_perms="$("$bt/aapt2" dump permissions "$apk")"
 if printf '%s\n' "$raw_perms" | grep -qi "android\.permission\.INTERNET"; then

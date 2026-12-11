@@ -50,6 +50,8 @@ pub enum StoreError {
     RequiresStreamingAccess,
     #[error("payload exceeds 2 GiB item ceiling")]
     PayloadTooLarge,
+    #[error("vault index is full (32 MiB encoded catalog limit); delete items before adding more")]
+    CatalogCapacityExceeded,
     #[error("filesystem I/O error")]
     Io,
 }
@@ -168,10 +170,10 @@ fn shred_file_contents_and_unlink(
     chaff: &mut [u8],
     rng: &mut dyn Csprng,
     sync_each: bool,
-) -> Result<(), StoreError> {
+) -> Result<bool, StoreError> {
     let meta = match fs::metadata(path) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(_) => return Err(StoreError::Io),
     };
     let file_len = meta.len();
@@ -196,8 +198,8 @@ fn shred_file_contents_and_unlink(
         }
     }
     match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(_) => Err(StoreError::Io),
     }
 }
@@ -213,7 +215,7 @@ pub fn shred_and_unlink(path: &Path, rng: &mut dyn Csprng) -> Result<(), StoreEr
         return Ok(());
     }
     let mut chaff = Zeroizing::new(vec![0u8; SHRED_WINDOW_BYTES]);
-    shred_file_contents_and_unlink(path, &mut chaff, rng, true)?;
+    let _ = shred_file_contents_and_unlink(path, &mut chaff, rng, true)?;
     if let Some(parent) = path.parent() {
         let parent_dir = if parent.as_os_str().is_empty() {
             Path::new(".")
@@ -252,8 +254,9 @@ pub fn sweep_stale_temp_files(store_dir: &Path, rng: &mut dyn Csprng) -> Result<
             && path.is_file()
         {
             let buf = chaff.get_or_insert_with(|| Zeroizing::new(vec![0u8; SHRED_WINDOW_BYTES]));
-            shred_file_contents_and_unlink(&path, buf, rng, false)?;
-            swept += 1;
+            if shred_file_contents_and_unlink(&path, buf, rng, false)? {
+                swept += 1;
+            }
         }
     }
     if swept > 0 {
@@ -285,6 +288,34 @@ pub fn list_block_ids(store_dir: &Path) -> Result<Vec<[u8; 16]>, StoreError> {
     Ok(ids)
 }
 
+/// Batch-shreds an explicit slice of `.blk` identifiers inside `store_dir` without per-file
+/// `fsync` overhead, sweeps any leftover `<name>.tmp.<16hex>` files, and syncs `store_dir` once.
+///
+/// # Errors
+/// Returns [`StoreError`] if file shredding, temp-file sweeping, or RNG fails.
+pub fn shred_block_ids(
+    store_dir: &Path,
+    ids: &[[u8; 16]],
+    rng: &mut dyn Csprng,
+) -> Result<usize, StoreError> {
+    if !store_dir.exists() {
+        return Ok(0);
+    }
+    let mut chaff = Zeroizing::new(vec![0u8; SHRED_WINDOW_BYTES]);
+    let mut shredded = 0usize;
+    for id in ids {
+        let p = block_path(store_dir, id);
+        if shred_file_contents_and_unlink(&p, &mut chaff, rng, false)? {
+            shredded += 1;
+        }
+    }
+    let swept = sweep_stale_temp_files(store_dir, rng)?;
+    if shredded > 0 || swept > 0 {
+        let _ = sync_parent_dir(store_dir);
+    }
+    Ok(shredded)
+}
+
 /// Set-complement Duress Shredder: shreds and unlinks every `.blk` file in `store_dir`
 /// whose ID is NOT in `keep_set` (preserving `100%` of Decoy blocks while wiping `100%`
 /// of Primary index, Primary attachment, and pending Quick-Drop blocks without needing `K_user`!),
@@ -303,8 +334,9 @@ pub fn shred_complement_blocks(
     for id in all {
         if !keep_set.contains(&id) {
             let p = block_path(store_dir, &id);
-            shred_file_contents_and_unlink(&p, &mut chaff, rng, false)?;
-            shredded += 1;
+            if shred_file_contents_and_unlink(&p, &mut chaff, rng, false)? {
+                shredded += 1;
+            }
         }
     }
     let swept = sweep_stale_temp_files(store_dir, rng)?;

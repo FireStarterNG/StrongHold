@@ -1,7 +1,7 @@
 //! Pure-Rust `ZeroizeOnDrop` In-RAM Vault Catalog, Tokenized Full-Text Search, & Chunked Payload Persistence.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::Read as _;
 use std::path::Path;
 
@@ -19,10 +19,19 @@ use crate::{
 pub const MAX_ITEM_PAYLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Maximum payload size readable or writable via legacy single-buffer RAM APIs (`64 MiB`).
 pub const MAX_IN_RAM_GET_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum on-disk byte size of a serialized `VaultCatalog` index block (`32 MiB`).
+const MAX_ENCODED_CATALOG_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum on-disk byte size of a single `4 MiB` (`1,035 * 4096 = 4,239,360 B`) encrypted payload `.blk`.
 const MAX_ENCODED_PAYLOAD_BLOCK_BYTES: usize =
     STREAM_CHUNK_PLAIN_MAX.div_ceil(PAGE_DATA_CAP) * PAGE_BYTES;
 const _: () = assert!(MAX_ENCODED_PAYLOAD_BLOCK_BYTES == 1_035 * PAGE_BYTES);
+
+/// On-disk byte size of a catalog whose serialized JSON is `json_len` bytes (`>= 1` page).
+const fn encoded_catalog_len(json_len: usize) -> usize {
+    let pages = json_len.div_ceil(PAGE_DATA_CAP);
+    let pages = if pages == 0 { 1 } else { pages };
+    pages.saturating_mul(PAGE_BYTES)
+}
 
 /// Reads, bounds-checks (`<= 1,035 * 4096 B` *before* allocating `Vec`), authenticates, and decrypts
 /// a single payload `.blk` chunk (`<= 4 MiB` plaintext) into volatile `Zeroizing<Vec<u8>>` RAM.
@@ -193,7 +202,7 @@ impl VaultCatalog {
     /// Loads and decrypts a `VaultCatalog` from its headerless `4096 B`-paged index block.
     ///
     /// # Errors
-    /// Returns [`StoreError`] if missing, tampered, or decrypted with the wrong `VMK`.
+    /// Returns [`StoreError`] if missing, oversized (`> 32 MiB`), tampered, or decrypted with the wrong `VMK`.
     pub fn load_from_disk(
         store_dir: &Path,
         vault_id: &[u8; 32],
@@ -201,17 +210,56 @@ impl VaultCatalog {
         vmk: &Key32,
     ) -> Result<Self, StoreError> {
         let idx_key = derive_subkey(vmk, vault_id, "catalog.index")?;
-        let path = block_path(store_dir, index_block_id);
-        let raw = fs::read(&path).map_err(|_| StoreError::Io)?;
+        let f = File::open(block_path(store_dir, index_block_id)).map_err(|_| StoreError::Io)?;
+        let file_len = f.metadata().map_err(|_| StoreError::Io)?.len();
+        if file_len == 0
+            || file_len > (MAX_ENCODED_CATALOG_BYTES as u64)
+            || !file_len.is_multiple_of(PAGE_BYTES as u64)
+        {
+            return Err(StoreError::CorruptFormat("catalog_block_size_bounds"));
+        }
+        let cap = usize::try_from(file_len)
+            .map_err(|_| StoreError::CorruptFormat("catalog_block_size_bounds"))?;
+        let mut raw = Vec::with_capacity(cap);
+        f.take((MAX_ENCODED_CATALOG_BYTES as u64) + 1)
+            .read_to_end(&mut raw)
+            .map_err(|_| StoreError::Io)?;
+        if raw.is_empty()
+            || raw.len() > MAX_ENCODED_CATALOG_BYTES
+            || !raw.len().is_multiple_of(PAGE_BYTES)
+        {
+            return Err(StoreError::CorruptFormat("catalog_block_size_bounds"));
+        }
         let json_bytes = decode_pages(&idx_key, vault_id, index_block_id, &raw)?;
         serde_json::from_slice(&json_bytes)
             .map_err(|_| StoreError::CorruptFormat("catalog_json_decode"))
     }
 
+    /// Returns `true` if `item_id` exists in this catalog with exact `expected_blocks` and `expected_size_bytes`.
+    #[must_use]
+    pub fn item_matches_blocks_and_size(
+        &self,
+        item_id: &[u8; 16],
+        expected_blocks: &[[u8; 16]],
+        expected_size_bytes: u64,
+    ) -> bool {
+        self.items.iter().any(|it| {
+            &it.id_bytes == item_id
+                && it.size_bytes == expected_size_bytes
+                && it.chunk_blocks.as_slice() == expected_blocks
+        })
+    }
+
     /// Persists the `VaultCatalog` to its headerless `4096 B`-paged index block (`0` `-wal`/`-shm`).
     ///
+    /// Refuses, before touching disk, to write an index block larger than the `32 MiB`
+    /// (`MAX_ENCODED_CATALOG_BYTES`) bound that [`VaultCatalog::load_from_disk`] enforces, so a save
+    /// can never produce a catalog that the next unlock rejects. Every caller rolls its in-RAM
+    /// mutation back on error, and the previous on-disk index stays intact.
+    ///
     /// # Errors
-    /// Returns [`StoreError`] on serialization, encryption, or I/O failure.
+    /// Returns [`StoreError::CatalogCapacityExceeded`] if the encoded catalog would exceed `32 MiB`,
+    /// or another [`StoreError`] on serialization, encryption, or I/O failure.
     pub fn save_to_disk(
         &self,
         store_dir: &Path,
@@ -225,6 +273,9 @@ impl VaultCatalog {
             serde_json::to_vec(self)
                 .map_err(|_| StoreError::CorruptFormat("catalog_json_encode"))?,
         );
+        if encoded_catalog_len(json_bytes.len()) > MAX_ENCODED_CATALOG_BYTES {
+            return Err(StoreError::CatalogCapacityExceeded);
+        }
         let paged = encode_pages(&idx_key, vault_id, index_block_id, &json_bytes, rng)?;
         write_synced(&block_path(store_dir, index_block_id), &paged)
     }
@@ -661,6 +712,7 @@ impl VaultCatalog {
 mod tests {
     use super::*;
     use crate::list_block_ids;
+    use std::fs;
     use stronghold_crypto::DeterministicCsprng;
 
     #[test]
@@ -687,6 +739,197 @@ mod tests {
                 "unexpected leftover temp file: {name}"
             );
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Synthetic 16 KiB-search-body note whose JSON width is constant (every id byte has 3 digits),
+    /// so the largest catalog that fits the `32 MiB` bound can be computed instead of searched for.
+    fn synthetic_note(n: usize) -> VaultItemMeta {
+        let mut id = [100u8; 16];
+        id[0] += (n % 100) as u8;
+        id[1] += ((n / 100) % 100) as u8;
+        id[2] += ((n / 10_000) % 100) as u8;
+        VaultItemMeta {
+            id_bytes: id,
+            kind: ItemKind::Note,
+            title: format!("synthetic note {n:06}"),
+            subtitle: String::new(),
+            tags: Vec::new(),
+            mime_type: "text/plain".to_owned(),
+            size_bytes: 16_384,
+            created_at_unix: 1_700_000_000,
+            updated_at_unix: 1_700_000_000,
+            wrapped_dek: vec![0xA5; 72],
+            chunk_blocks: Vec::new(),
+            search_body: "a".repeat(16_384),
+        }
+    }
+
+    /// Largest JSON length that still encodes to `<= MAX_ENCODED_CATALOG_BYTES` on disk.
+    const MAX_CATALOG_JSON_BYTES: usize = (MAX_ENCODED_CATALOG_BYTES / PAGE_BYTES) * PAGE_DATA_CAP;
+
+    /// Returns a catalog holding the largest number of [`synthetic_note`] items that fits the bound.
+    fn catalog_at_capacity() -> VaultCatalog {
+        let json_len = |count: usize| {
+            let mut probe = VaultCatalog::new();
+            probe.items.extend((0..count).map(synthetic_note));
+            serde_json::to_vec(&probe).unwrap().len()
+        };
+        let per_item = json_len(3) - json_len(2);
+        let base = json_len(2) - 2 * per_item;
+        let max_items = (MAX_CATALOG_JSON_BYTES - base) / per_item;
+        assert!(
+            max_items > 1_000,
+            "bound should allow thousands of long notes"
+        );
+
+        let mut cat = VaultCatalog::new();
+        cat.items.extend((0..max_items).map(synthetic_note));
+        let full_len = serde_json::to_vec(&cat).unwrap().len();
+        assert!(full_len <= MAX_CATALOG_JSON_BYTES && full_len + per_item > MAX_CATALOG_JSON_BYTES);
+        cat
+    }
+
+    #[test]
+    fn save_refuses_catalog_past_the_load_bound_and_rolls_back() {
+        let tmp = std::env::temp_dir().join(format!(
+            "stronghold_catalog_cap_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mut rng = DeterministicCsprng::from_seed([0x73; 32]);
+        let vid = [0x46; 32];
+        let idx_blk = [0x91; 16];
+        let vmk = Key32::from_bytes([0xD5; 32]);
+        let idx_key = derive_subkey(&vmk, &vid, "catalog.index").unwrap();
+
+        // `encoded_catalog_len` is exactly what `encode_pages` writes, and the save bound equals the
+        // `load_from_disk` bound: MAX_CATALOG_JSON_BYTES fits, one byte more does not.
+        for len in [
+            0usize,
+            1,
+            PAGE_DATA_CAP,
+            PAGE_DATA_CAP + 1,
+            3 * PAGE_DATA_CAP,
+        ] {
+            let paged = encode_pages(&idx_key, &vid, &idx_blk, &vec![0x41; len], &mut rng).unwrap();
+            assert_eq!(paged.len(), encoded_catalog_len(len));
+        }
+        assert_eq!(
+            encoded_catalog_len(MAX_CATALOG_JSON_BYTES),
+            MAX_ENCODED_CATALOG_BYTES
+        );
+        assert!(encoded_catalog_len(MAX_CATALOG_JSON_BYTES + 1) > MAX_ENCODED_CATALOG_BYTES);
+
+        // A small catalog is on disk; then the in-RAM catalog grows to capacity.
+        let mut small = VaultCatalog::new();
+        small.items.push(synthetic_note(999_999));
+        small
+            .save_to_disk(&tmp, &vid, &idx_blk, &vmk, &mut rng)
+            .unwrap();
+        drop(small);
+        let on_disk = fs::read(block_path(&tmp, &idx_blk)).unwrap();
+        let mut cat = catalog_at_capacity();
+        let max_items = cat.len();
+
+        // One more item would encode past the bound: refused before any write, index untouched.
+        cat.items.push(synthetic_note(max_items));
+        assert!(matches!(
+            cat.save_to_disk(&tmp, &vid, &idx_blk, &vmk, &mut rng),
+            Err(StoreError::CatalogCapacityExceeded)
+        ));
+        let _ = cat.items.pop();
+        assert_eq!(fs::read(block_path(&tmp, &idx_blk)).unwrap(), on_disk);
+
+        // A real mutation at capacity fails cleanly: RAM catalog rolled back, the freshly written
+        // payload chunk shredded, and the on-disk index byte-identical (the vault still unlocks).
+        let blocks_before = list_block_ids(&tmp).unwrap();
+        let put = cat.put_item(
+            &tmp,
+            &vid,
+            &idx_blk,
+            &vmk,
+            None,
+            ItemKind::Note,
+            "one note too many".to_owned(),
+            String::new(),
+            Vec::new(),
+            "text/plain".to_owned(),
+            "b".repeat(16_384).as_bytes(),
+            1_700_000_100,
+            &mut rng,
+        );
+        assert!(matches!(put, Err(StoreError::CatalogCapacityExceeded)));
+        assert_eq!(cat.len(), max_items);
+        assert_eq!(list_block_ids(&tmp).unwrap(), blocks_before);
+        assert_eq!(fs::read(block_path(&tmp, &idx_blk)).unwrap(), on_disk);
+        assert_eq!(
+            VaultCatalog::load_from_disk(&tmp, &vid, &idx_blk, &vmk)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "three 32 MiB AEAD passes; exercised by the --release suite"
+    )]
+    fn largest_saveable_catalog_loads_and_stays_usable() {
+        let tmp = std::env::temp_dir().join(format!(
+            "stronghold_catalog_cap_roundtrip_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mut rng = DeterministicCsprng::from_seed([0x74; 32]);
+        let vid = [0x47; 32];
+        let idx_blk = [0x92; 16];
+        let vmk = Key32::from_bytes([0xD6; 32]);
+
+        let mut cat = catalog_at_capacity();
+        let max_items = cat.len();
+        cat.save_to_disk(&tmp, &vid, &idx_blk, &vmk, &mut rng)
+            .unwrap();
+        let disk_len = fs::metadata(block_path(&tmp, &idx_blk)).unwrap().len();
+        // Within one synthetic note (< 8 pages) of the bound, and never past it.
+        assert!(disk_len <= MAX_ENCODED_CATALOG_BYTES as u64);
+        assert!(disk_len + (8 * PAGE_BYTES) as u64 > MAX_ENCODED_CATALOG_BYTES as u64);
+        assert_eq!(
+            VaultCatalog::load_from_disk(&tmp, &vid, &idx_blk, &vmk)
+                .unwrap()
+                .len(),
+            max_items
+        );
+
+        // Deleting makes room again, so a full vault stays usable.
+        let victim = cat.items[0].id_bytes;
+        cat.delete_item(&tmp, &vid, &idx_blk, &vmk, &victim, &mut rng)
+            .unwrap();
+        cat.put_item(
+            &tmp,
+            &vid,
+            &idx_blk,
+            &vmk,
+            None,
+            ItemKind::Note,
+            "fits after delete".to_owned(),
+            String::new(),
+            Vec::new(),
+            "text/plain".to_owned(),
+            b"short body",
+            1_700_000_200,
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(cat.len(), max_items);
 
         let _ = fs::remove_dir_all(&tmp);
     }

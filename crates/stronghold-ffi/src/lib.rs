@@ -501,6 +501,10 @@ mod tests {
             .unwrap()
             .to_owned();
 
+        let missing_op = call_c_abi(r#"{"cmd":"confirm_duress_shred"}"#.to_owned());
+        assert_eq!(missing_op["ok"], false);
+        assert_eq!(missing_op["error"], "duress_op_id_required");
+
         let confirmed = call_c_abi(
             serde_json::json!({
                 "cmd": "confirm_duress_shred",

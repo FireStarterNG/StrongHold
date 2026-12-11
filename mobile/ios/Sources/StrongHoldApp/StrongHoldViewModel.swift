@@ -292,6 +292,7 @@ public final class StrongHoldViewModel: ObservableObject {
     }
 
     private let enclave = SecureEnclaveCustody()
+    private var uiEpoch: UInt64 = 0
     private var clipboardTask: Task<Void, Never>? = nil
     private var streamExportTask: Task<Void, Never>? = nil
     private var pendingStreamExportSummary: (String, UInt64)? = nil
@@ -302,6 +303,7 @@ public final class StrongHoldViewModel: ObservableObject {
     }
 
     private func bootstrap() {
+        let startEpoch = self.uiEpoch
         let rootPath = enclave.storageRootPath()
         let tier = enclave.detectSiliconTier()
         let bioArmed = enclave.isBiometricTrapConfigured()
@@ -319,17 +321,26 @@ public final class StrongHoldViewModel: ObservableObject {
                 if let k1 = k1 { initReq["hw_k1_b64"] = k1 }
 
                 var initRes = StrongHoldFfiClient.dispatch(initReq)
-                if initRes.hardware_directive?.action == "rotate_alias_to_chaff",
-                   let idx = initRes.hardware_directive?.alias_index {
-                    if enclaveRef.rotateAliasToChaff(aliasIndex: Int(idx)) {
-                        var confirmReq: [String: Any] = ["cmd": "confirm_duress_shred"]
-                        if let opId = initRes.hardware_directive?.op_id {
-                            confirmReq["op_id"] = opId
-                        }
-                        let confirmed = StrongHoldFfiClient.dispatch(confirmReq)
-                        if confirmed.ok {
-                            initRes = confirmed
-                        }
+                if initRes.hardware_directive?.action == "rotate_alias_to_chaff" {
+                    guard let idx = initRes.hardware_directive?.alias_index,
+                          let opId = initRes.hardware_directive?.op_id,
+                          !opId.isEmpty else {
+                        stronghold_zeroize_now()
+                        return FfiResponse.failure("duress_op_id_required", duressPending: true)
+                    }
+                    guard enclaveRef.rotateAliasToChaff(aliasIndex: Int(idx)) else {
+                        stronghold_zeroize_now()
+                        return FfiResponse.failure("silicon_key_destroy_failed", duressPending: true)
+                    }
+                    let confirmed = StrongHoldFfiClient.dispatch([
+                        "cmd": "confirm_duress_shred",
+                        "op_id": opId
+                    ])
+                    if confirmed.ok {
+                        initRes = confirmed
+                    } else {
+                        stronghold_zeroize_now()
+                        return confirmed
                     }
                 }
                 return initRes
@@ -337,8 +348,9 @@ public final class StrongHoldViewModel: ObservableObject {
 
             self.siliconTier = tier
             self.biometricTrapArmed = bioArmed
-            self.status = res.status ?? .empty
             self.ready = true
+            guard self.uiEpoch == startEpoch else { return }
+            self.status = res.status ?? .empty
             if !res.ok {
                 self.errorMessage = res.error
             }
@@ -351,6 +363,8 @@ public final class StrongHoldViewModel: ObservableObject {
     }
 
     public func lockAndZeroizeImmediate() {
+        uiEpoch &+= 1
+        let startEpoch = uiEpoch
         stronghold_zeroize_now()
         streamExportTask?.cancel()
         streamExportTask = nil
@@ -375,10 +389,11 @@ public final class StrongHoldViewModel: ObservableObject {
         status.pq_kem_fingerprint_hex = nil
         status.pq_kem_public_key_b64 = nil
 
-        Task.detached {
+        Task.detached { [weak self] in
             let st = StrongHoldFfiClient.dispatch(["cmd": "status"])
             if let s = st.status {
                 await MainActor.run {
+                    guard let self = self, self.uiEpoch == startEpoch else { return }
                     self.status = s
                 }
             }
@@ -454,6 +469,7 @@ public final class StrongHoldViewModel: ObservableObject {
             errorMessage = "Enter vault passphrase."
             return
         }
+        let startEpoch = self.uiEpoch
         busy = true
         errorMessage = nil
         transientMessage = nil
@@ -471,20 +487,25 @@ public final class StrongHoldViewModel: ObservableObject {
 
                 var unlockRes = StrongHoldFfiClient.dispatch(req)
                 if unlockRes.ok {
-                    if unlockRes.hardware_directive?.action == "rotate_alias_to_chaff",
-                       let idx = unlockRes.hardware_directive?.alias_index {
+                    if unlockRes.hardware_directive?.action == "rotate_alias_to_chaff" {
+                        guard let idx = unlockRes.hardware_directive?.alias_index,
+                              let opId = unlockRes.hardware_directive?.op_id,
+                              !opId.isEmpty else {
+                            stronghold_zeroize_now()
+                            return (FfiResponse.failure("duress_op_id_required", duressPending: true), [FfiItemSummary]())
+                        }
                         // Two-phase silicon-first duress: verify Secure Enclave deletion FIRST,
                         // then immediately dispatch `confirm_duress_shred` to shred flash & open Decoy.
                         guard enclaveRef.rotateAliasToChaff(aliasIndex: Int(idx)) else {
                             stronghold_zeroize_now()
                             return (FfiResponse.failure("silicon_key_destroy_failed", duressPending: true), [FfiItemSummary]())
                         }
-                        var confirmReq: [String: Any] = ["cmd": "confirm_duress_shred"]
-                        if let opId = unlockRes.hardware_directive?.op_id {
-                            confirmReq["op_id"] = opId
-                        }
-                        unlockRes = StrongHoldFfiClient.dispatch(confirmReq)
+                        unlockRes = StrongHoldFfiClient.dispatch([
+                            "cmd": "confirm_duress_shred",
+                            "op_id": opId
+                        ])
                         guard unlockRes.ok else {
+                            stronghold_zeroize_now()
                             return (unlockRes, [FfiItemSummary]())
                         }
                     }
@@ -494,6 +515,7 @@ public final class StrongHoldViewModel: ObservableObject {
                 return (unlockRes, [FfiItemSummary]())
             }.value
 
+            guard self.uiEpoch == startEpoch else { return }
             self.busy = false
             if res.ok, let st = res.status {
                 self.status = st
@@ -510,6 +532,7 @@ public final class StrongHoldViewModel: ObservableObject {
     /// Evaluates `LAContext(.deviceOwnerAuthenticationWithBiometrics)`, rotates the Primary Secure Enclave
     /// key to chaff, executes cryptographic erasure of Primary blocks, and opens the Decoy Vault with zero panic UI.
     public func triggerBiometricHoneyTrap() {
+        let startEpoch = self.uiEpoch
         errorMessage = nil
         transientMessage = nil
         let enclaveRef = self.enclave
@@ -521,6 +544,7 @@ public final class StrongHoldViewModel: ObservableObject {
                 break
             case .success(let bioB64):
                 Task { @MainActor in
+                    guard self.uiEpoch == startEpoch else { return }
                     let (duressRes, listed) = await Task.detached(priority: .userInitiated) {
                         let (k0, k1) = enclaveRef.unwrapSlotSecretsBase64()
                         var duressReq: [String: Any] = [
@@ -532,18 +556,23 @@ public final class StrongHoldViewModel: ObservableObject {
 
                         var res = StrongHoldFfiClient.dispatch(duressReq)
                         if res.ok {
-                            if res.hardware_directive?.action == "rotate_alias_to_chaff",
-                               let idx = res.hardware_directive?.alias_index {
+                            if res.hardware_directive?.action == "rotate_alias_to_chaff" {
+                                guard let idx = res.hardware_directive?.alias_index,
+                                      let opId = res.hardware_directive?.op_id,
+                                      !opId.isEmpty else {
+                                    stronghold_zeroize_now()
+                                    return (FfiResponse.failure("duress_op_id_required", duressPending: true), [FfiItemSummary]())
+                                }
                                 guard enclaveRef.rotateAliasToChaff(aliasIndex: Int(idx)) else {
                                     stronghold_zeroize_now()
                                     return (FfiResponse.failure("silicon_key_destroy_failed", duressPending: true), [FfiItemSummary]())
                                 }
-                                var confirmReq: [String: Any] = ["cmd": "confirm_duress_shred"]
-                                if let opId = res.hardware_directive?.op_id {
-                                    confirmReq["op_id"] = opId
-                                }
-                                res = StrongHoldFfiClient.dispatch(confirmReq)
+                                res = StrongHoldFfiClient.dispatch([
+                                    "cmd": "confirm_duress_shred",
+                                    "op_id": opId
+                                ])
                                 guard res.ok else {
+                                    stronghold_zeroize_now()
                                     return (res, [FfiItemSummary]())
                                 }
                             }
@@ -553,6 +582,7 @@ public final class StrongHoldViewModel: ObservableObject {
                         return (res, [FfiItemSummary]())
                     }.value
 
+                    guard self.uiEpoch == startEpoch else { return }
                     if duressRes.ok, let st = duressRes.status {
                         self.status = st
                         self.items = listed
@@ -664,6 +694,7 @@ public final class StrongHoldViewModel: ObservableObject {
 
     public func refreshItems() {
         guard status.unlocked else { return }
+        let startEpoch = uiEpoch
         let q = searchQuery
         let cat = selectedCategory
         Task {
@@ -672,6 +703,7 @@ public final class StrongHoldViewModel: ObservableObject {
                 if let c = cat { req["kind"] = c.rawValue }
                 return StrongHoldFfiClient.dispatch(req)
             }.value
+            guard self.uiEpoch == startEpoch, self.status.unlocked else { return }
             if res.ok {
                 self.items = res.items ?? []
                 if let st = res.status { self.status = st }
@@ -809,6 +841,7 @@ public final class StrongHoldViewModel: ObservableObject {
     }
 
     public func openItemDetail(id: String) {
+        let startEpoch = self.uiEpoch
         busy = true
         errorMessage = nil
         Task {
@@ -876,6 +909,7 @@ public final class StrongHoldViewModel: ObservableObject {
                 }
             }.value
 
+            guard self.uiEpoch == startEpoch else { return }
             self.busy = false
             if let d = detail {
                 self.activeDetail = d
@@ -886,6 +920,7 @@ public final class StrongHoldViewModel: ObservableObject {
     }
 
     public func verifyLargeItemIntegrity(id: String) {
+        let startEpoch = self.uiEpoch
         verifyingIntegrity = true
         transferProgress = nil
         transferLabel = "Verifying 100% XChaCha20-Poly1305 AEAD pages & BLAKE3-256..."
@@ -898,6 +933,7 @@ public final class StrongHoldViewModel: ObservableObject {
                 ])
             }.value
 
+            guard self.uiEpoch == startEpoch else { return }
             self.verifyingIntegrity = false
             self.transferLabel = nil
             self.transferProgress = nil
@@ -919,9 +955,10 @@ public final class StrongHoldViewModel: ObservableObject {
     }
 
     /// Streams decrypted `4 MiB` chunks (`StrongHoldFfiClient.readItemChunk`) into a backup-excluded,
-    /// `completeFileProtectionUntilFirstUserAuthentication` staging file using `<= 4 MiB` RAM so
-    /// files up to `2 GiB` can be exported cleanly on iOS via `UIDocumentPickerViewController`,
-    /// shredding and deleting the staged file immediately on completion, cancellation, or lock.
+    /// `FileProtectionType.complete` generic `stronghold-export.<ext>` local staging file using
+    /// `<= 4 MiB` RAM so files up to `2 GiB` can be exported cleanly on iOS via
+    /// `UIDocumentPickerViewController`, shredding and deleting the staged file immediately on
+    /// completion, cancellation, lock/wipe, and startup.
     public func streamExportItemToDocumentPicker(
         id: String,
         onReadyForPicker: @escaping () -> Void = {}
@@ -929,6 +966,7 @@ public final class StrongHoldViewModel: ObservableObject {
         streamExportTask?.cancel()
         cleanupStreamExportStaging()
 
+        let startEpoch = self.uiEpoch
         busy = true
         errorMessage = nil
         transientMessage = nil
@@ -948,19 +986,52 @@ public final class StrongHoldViewModel: ObservableObject {
                 }
                 let chunkCount = metaRes.chunk_count ?? 0
                 let totalBytes = summary.size_bytes
-                let stagingDir = Self.prepareExportStagingDirectory(rootPath: rootPath)
-                let fileName = Self.sanitizeExportFileName(summary.title)
+                let stagingDir: URL
+                do {
+                    stagingDir = try Self.prepareExportStagingDirectory(rootPath: rootPath)
+                } catch {
+                    Self.shredAndClearExportStaging(rootPath: rootPath)
+                    return .failure(NSError(
+                        domain: "StrongHold",
+                        code: 2,
+                        userInfo: [NSLocalizedDescriptionKey: "Unable to prepare protected export staging directory."]
+                    ))
+                }
+                let ext = URL(fileURLWithPath: Self.sanitizeExportFileName(summary.title))
+                    .pathExtension
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
+                let fileName = ext.isEmpty ? "stronghold-export.bin" : "stronghold-export.\(ext.lowercased())"
                 let destURL = stagingDir.appendingPathComponent(fileName, isDirectory: false)
 
-                _ = FileManager.default.createFile(
+                let created = FileManager.default.createFile(
                     atPath: destURL.path,
                     contents: Data(),
-                    attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+                    attributes: [.protectionKey: FileProtectionType.complete]
                 )
-                var rv = URLResourceValues()
-                rv.isExcludedFromBackup = true
-                var mutableDest = destURL
-                try? mutableDest.setResourceValues(rv)
+                guard created else {
+                    Self.shredAndRemoveFile(destURL)
+                    Self.shredAndClearExportStaging(rootPath: rootPath)
+                    return .failure(NSError(
+                        domain: "StrongHold",
+                        code: 2,
+                        userInfo: [NSLocalizedDescriptionKey: "Unable to create complete-protected export staging file."]
+                    ))
+                }
+                do {
+                    var rv = URLResourceValues()
+                    rv.isExcludedFromBackup = true
+                    var mutableDest = destURL
+                    try mutableDest.setResourceValues(rv)
+                } catch {
+                    Self.shredAndRemoveFile(destURL)
+                    Self.shredAndClearExportStaging(rootPath: rootPath)
+                    return .failure(NSError(
+                        domain: "StrongHold",
+                        code: 2,
+                        userInfo: [NSLocalizedDescriptionKey: "Unable to exclude staged export file from backup."]
+                    ))
+                }
 
                 guard let output = OutputStream(url: destURL, append: false) else {
                     Self.shredAndRemoveFile(destURL)
@@ -1033,6 +1104,7 @@ public final class StrongHoldViewModel: ObservableObject {
 
                     if let strongSelf = self {
                         await MainActor.run {
+                            guard strongSelf.uiEpoch == startEpoch else { return }
                             strongSelf.transferProgress = pct
                             strongSelf.transferLabel = label
                         }
@@ -1050,6 +1122,14 @@ public final class StrongHoldViewModel: ObservableObject {
                 }
                 return .success((destURL, summary.title, exportedBytes))
             }.value
+
+            guard self.uiEpoch == startEpoch else {
+                if case .success(let (url, _, _)) = outcome {
+                    Self.shredAndRemoveFile(url)
+                }
+                Self.shredAndClearExportStaging(rootPath: rootPath)
+                return
+            }
 
             self.busy = false
             self.transferProgress = nil
@@ -1370,19 +1450,19 @@ public final class StrongHoldViewModel: ObservableObject {
         return nonHidden.isEmpty ? "stronghold-export.bin" : String(nonHidden)
     }
 
-    nonisolated private static func prepareExportStagingDirectory(rootPath: String) -> URL {
+    nonisolated private static func prepareExportStagingDirectory(rootPath: String) throws -> URL {
         let stagingDir = URL(fileURLWithPath: rootPath, isDirectory: true)
             .appendingPathComponent("export-staging", isDirectory: true)
         shredAndClearExportStaging(rootPath: rootPath)
-        try? FileManager.default.createDirectory(
+        try FileManager.default.createDirectory(
             at: stagingDir,
             withIntermediateDirectories: true,
-            attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+            attributes: [.protectionKey: FileProtectionType.complete]
         )
         var rv = URLResourceValues()
         rv.isExcludedFromBackup = true
         var mutableDir = stagingDir
-        try? mutableDir.setResourceValues(rv)
+        try mutableDir.setResourceValues(rv)
         return stagingDir
     }
 

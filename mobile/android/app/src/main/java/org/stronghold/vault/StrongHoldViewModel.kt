@@ -96,6 +96,7 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
 
     private var clipboardClearJob: Job? = null
     private var copiedSecretActive: Boolean = false
+    private val uiEpoch = java.util.concurrent.atomic.AtomicLong(0L)
     @Volatile
     private var pendingStreamExportItemId: String? = null
 
@@ -104,6 +105,7 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     private fun initializeEngine() {
+        val startEpoch = uiEpoch.get()
         viewModelScope.launch {
             val (initRes, tier, bioArmed) = withContext(Dispatchers.IO) {
                 val rootPath = appContext.noBackupFilesDir.absolutePath
@@ -111,14 +113,28 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
                 var res = StrongHoldBridge.initStorage(rootPath, k0, k1)
                 val dir = res.hardwareDirective
                 if (dir is HardwareDirectiveUi.RotateAliasToChaff) {
-                    if (enclave.rotateAliasToChaff(dir.aliasIndex)) {
-                        val confirmed = StrongHoldBridge.confirmDuressShred(dir.opId)
+                    val opId = dir.opId
+                    if (opId.isNullOrBlank()) {
+                        StrongHoldBridge.zeroizeNow()
+                        res = DispatchResult(ok = false, error = "duress_op_id_required")
+                    } else if (enclave.rotateAliasToChaff(dir.aliasIndex)) {
+                        val confirmed = StrongHoldBridge.confirmDuressShred(opId)
                         if (confirmed.ok) {
                             res = confirmed
+                        } else {
+                            StrongHoldBridge.zeroizeNow()
+                            res = confirmed
                         }
+                    } else {
+                        StrongHoldBridge.zeroizeNow()
+                        res = DispatchResult(ok = false, error = "silicon_key_destroy_failed")
                     }
                 }
                 Triple(res, enclave.detectSiliconTier(), enclave.isBiometricTrapConfigured())
+            }
+            if (uiEpoch.get() != startEpoch) {
+                _uiState.update { it.copy(ready = true, siliconTier = tier, biometricTrapArmed = bioArmed) }
+                return@launch
             }
             _uiState.update {
                 it.copy(
@@ -137,10 +153,11 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     /**
-     * Synchronous `< 10 ms` counter-forensic wipe invoked by manual Lock, USB attach,
-     * screen-off, ADB toggle, backgrounding, or 120s inactivity timeout.
+     * Immediate counter-forensic RAM key zeroization + single-fsync batch stream-chunk shred
+     * invoked by manual Lock, USB attach, screen-off, ADB toggle, backgrounding, or 120s timeout.
      */
     fun lockAndZeroizeImmediate() {
+        val lockEpoch = uiEpoch.incrementAndGet()
         StrongHoldBridge.zeroizeNow()
         pendingStreamExportItemId = null
         closeActiveDetailResources()
@@ -168,8 +185,11 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
         }
         viewModelScope.launch(Dispatchers.IO) {
             val st = StrongHoldBridge.status()
+            if (uiEpoch.get() != lockEpoch) return@launch
             if (st.ok && st.status != null) {
-                _uiState.update { it.copy(status = st.status) }
+                _uiState.update {
+                    if (uiEpoch.get() != lockEpoch) it else it.copy(status = st.status)
+                }
             }
         }
     }
@@ -235,6 +255,7 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
             _uiState.update { it.copy(errorMessage = "Enter vault passphrase.") }
             return
         }
+        val startEpoch = uiEpoch.get()
         _uiState.update { it.copy(busy = true, errorMessage = null, transientMessage = null) }
         viewModelScope.launch {
             val (res, items) = withContext(Dispatchers.IO) {
@@ -243,6 +264,12 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
                 if (unlockRes.ok) {
                     val dir = unlockRes.hardwareDirective
                     if (dir is HardwareDirectiveUi.RotateAliasToChaff) {
+                        if (dir.opId.isNullOrBlank()) {
+                            StrongHoldBridge.zeroizeNow()
+                            return@withContext (
+                                DispatchResult(ok = false, error = "duress_op_id_required") to emptyList()
+                            )
+                        }
                         // Two-phase silicon-first duress: verify silicon key deletion FIRST,
                         // then immediately dispatch `confirm_duress_shred` to shred storage & open Decoy.
                         val siliconRotated = enclave.rotateAliasToChaff(dir.aliasIndex)
@@ -254,6 +281,7 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
                         }
                         unlockRes = StrongHoldBridge.confirmDuressShred(dir.opId)
                         if (!unlockRes.ok) {
+                            StrongHoldBridge.zeroizeNow()
                             return@withContext (unlockRes to emptyList())
                         }
                     }
@@ -263,6 +291,7 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
                     unlockRes to emptyList()
                 }
             }
+            if (uiEpoch.get() != startEpoch) return@launch
             if (res.ok && res.status != null) {
                 // Zero-panic seamless transition regardless of Primary or Decoy unlock!
                 _uiState.update {
@@ -293,6 +322,7 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
      * blocks and opens Decoy with zero panic indicators or warning banners.
      */
     fun onBiometricHoneyTrapAuthenticated() {
+        val startEpoch = uiEpoch.get()
         viewModelScope.launch {
             val (res, items) = withContext(Dispatchers.IO) {
                 val bioB64 = enclave.unwrapBiometricTrapSecretBase64()
@@ -302,6 +332,12 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
                 if (duressRes.ok) {
                     val dir = duressRes.hardwareDirective
                     if (dir is HardwareDirectiveUi.RotateAliasToChaff) {
+                        if (dir.opId.isNullOrBlank()) {
+                            StrongHoldBridge.zeroizeNow()
+                            return@withContext (
+                                DispatchResult(ok = false, error = "duress_op_id_required") to emptyList()
+                            )
+                        }
                         val siliconRotated = enclave.rotateAliasToChaff(dir.aliasIndex)
                         if (!siliconRotated) {
                             StrongHoldBridge.zeroizeNow()
@@ -311,6 +347,7 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
                         }
                         duressRes = StrongHoldBridge.confirmDuressShred(dir.opId)
                         if (!duressRes.ok) {
+                            StrongHoldBridge.zeroizeNow()
                             return@withContext (duressRes to emptyList())
                         }
                     }
@@ -320,6 +357,7 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
                     duressRes to emptyList()
                 }
             }
+            if (uiEpoch.get() != startEpoch) return@launch
             if (res.ok && res.status != null) {
                 _uiState.update {
                     it.copy(
@@ -433,6 +471,7 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
         query: String = _uiState.value.searchQuery,
         category: VaultItemKind? = _uiState.value.selectedCategory
     ) {
+        val startEpoch = uiEpoch.get()
         if (!_uiState.value.status.unlocked) return
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {
@@ -440,6 +479,7 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
             }
             if (res.ok) {
                 _uiState.update {
+                    if (uiEpoch.get() != startEpoch || !it.status.unlocked) return@update it
                     it.copy(
                         items = res.items,
                         status = res.status ?: it.status
@@ -572,6 +612,7 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun openItemDetail(itemId: String) {
+        val startEpoch = uiEpoch.get()
         _uiState.update { it.copy(busy = true, errorMessage = null) }
         viewModelScope.launch {
             val detail = withContext(Dispatchers.IO) {
@@ -700,6 +741,12 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
                 }
             }
 
+            if (uiEpoch.get() != startEpoch) {
+                if (detail is ActiveItemDetail.DocumentDetail) {
+                    runCatching { detail.pdfSession?.close() }
+                }
+                return@launch
+            }
             if (detail != null) {
                 closeActiveDetailResources()
                 _uiState.update { it.copy(busy = false, activeDetail = detail) }
@@ -710,6 +757,7 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun verifyActiveLargeFileIntegrity(itemId: String) {
+        val startEpoch = uiEpoch.get()
         _uiState.update { st ->
             val current = st.activeDetail as? ActiveItemDetail.LargeFileDetail
             if (current != null && current.summary.id == itemId) {
@@ -727,6 +775,7 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
             val res = withContext(Dispatchers.IO) {
                 StrongHoldBridge.verifyItemIntegrity(itemId)
             }
+            if (uiEpoch.get() != startEpoch) return@launch
             _uiState.update { st ->
                 val current = st.activeDetail as? ActiveItemDetail.LargeFileDetail
                 if (res.ok && res.blake3Hex != null) {
@@ -777,6 +826,7 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
     fun exportItemStreamingToUri(targetUri: Uri) {
         val itemId = pendingStreamExportItemId ?: return
         pendingStreamExportItemId = null
+        val startEpoch = uiEpoch.get()
         _uiState.update {
             it.copy(
                 busy = true,
@@ -803,6 +853,9 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
                     val wrote = appContext.contentResolver.openOutputStream(targetUri)?.use { output ->
                         for (chunkIdx in 0 until chunkCount) {
                             ensureActive()
+                            if (uiEpoch.get() != startEpoch) {
+                                throw IllegalStateException("Vault locked during streaming export.")
+                            }
                             val chunk = StrongHoldBridge.readItemChunkBytes(itemId, chunkIdx)
                                 ?: throw IllegalStateException("AEAD chunk $chunkIdx decryption failed.")
                             try {
@@ -823,8 +876,10 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
                             } else {
                                 "Decrypting & exporting ${formatTransferBytes(exportedBytes)}..."
                             }
-                            _uiState.update { st ->
-                                st.copy(transferProgress = progress, transferLabel = label)
+                            if (uiEpoch.get() == startEpoch) {
+                                _uiState.update { st ->
+                                    st.copy(transferProgress = progress, transferLabel = label)
+                                }
                             }
                         }
                         output.flush()
@@ -842,6 +897,8 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
                     Result.failure(e)
                 }
             }
+
+            if (uiEpoch.get() != startEpoch) return@launch
 
             _uiState.update { st ->
                 outcome.fold(

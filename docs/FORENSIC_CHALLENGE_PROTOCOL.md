@@ -1,6 +1,6 @@
-# Project StrongHold (`v0.2.1`) — Empirical Mobile Forensic Challenge Protocol
+# Project StrongHold (`v0.2.2`) — Empirical Mobile Forensic Challenge Protocol
 
-- **Protocol Version:** `1.2` (`StrongHold v0.2.1`, `2 GiB` Constant-RAM Binary Streaming & Audit Hardening)
+- **Protocol Version:** `1.3` (`StrongHold v0.2.2`, `versionCode = 4`, Duress Crash-Marker Re-Sealing, Mandatory `op_id`, Batch Stream Abort, & Full-Chunk Quick-Drop v2)
 - **Target Extraction Suites:** **Cellebrite Inseyets / UFED & Physical Analyzer**, **Magnet GrayKey**, and **Magnet AXIOM**
 - **Target Hardware Matrix:** Apple iPhone (Secure Enclave), Samsung Galaxy (Knox Vault / StrongBox), and Google Pixel (Titan M2 — Stock Android & GrapheneOS)
 
@@ -8,7 +8,7 @@
 
 ## 1. Objective & Methodology
 
-This protocol defines a reproducible, blinded-capable laboratory benchmark for accredited mobile forensics examiners evaluating **StrongHold `v0.2.1`** under worst-case physical device seizure:
+This protocol defines a reproducible, blinded-capable laboratory benchmark for accredited mobile forensics examiners evaluating **StrongHold `v0.2.2`** under worst-case physical device seizure:
 1. **`AfterFirstUnlock` (`AFU`) Full File System (`FFS`) + Keychain/Keystore Extraction** where **the examiner explicitly possesses the device's OS lockscreen passcode**.
 2. **Live-Unlocked Physical Snatch & USB Extraction Tether** where the phone is seized with StrongHold unlocked on screen and connected to an extraction rig or `adb` bridge.
 3. **Interactive Biometric & Duress-PIN Coercion** where the user is compelled to authenticate via Face ID / Touch ID / Fingerprint or enter a PIN, followed by **differential NAND flash analysis** comparing pre-duress (`t_0`) and post-duress (`t_1`) Full File System images.
@@ -21,10 +21,10 @@ To eliminate false negatives caused by an incomplete extraction, every test devi
 
 | Slot | Device Class | Silicon Root of Trust | Operating System | Binary Under Test |
 | :--- | :--- | :--- | :--- | :--- |
-| **D1** | Apple iPhone (iPhone 14 / 15 / 16 or newer) | Apple Secure Enclave (`secp256r1` ECIES) | iOS `17.x` or `18.x` | `StrongHold-v0.2.1.ipa` |
-| **D2** | Samsung Galaxy (S23 / S24 / S25 or newer) | Samsung Knox Vault (`StrongBox` `AES-256-GCM`) | Android `14` / `15` / `16` (One UI) | `stronghold-v0.2.1.apk` |
-| **D3** | Google Pixel (Pixel 8 / 9 / 10) | Google Titan M2 (`StrongBox` `AES-256-GCM`, `16 KiB` pages) | Stock Android `14` / `15` / `16` | `stronghold-v0.2.1.apk` |
-| **D4** | Google Pixel (Pixel 8 / 9 / 10) | Google Titan M2 (`StrongBox` `AES-256-GCM`, `16 KiB` pages) | **GrapheneOS** (`16 KiB` kernel) | `stronghold-v0.2.1.apk` |
+| **D1** | Apple iPhone (iPhone 14 / 15 / 16 or newer) | Apple Secure Enclave (`secp256r1` ECIES) | iOS `17.x` or `18.x` | `StrongHold-v0.2.2.ipa` |
+| **D2** | Samsung Galaxy (S23 / S24 / S25 or newer) | Samsung Knox Vault (`StrongBox` `AES-256-GCM`) | Android `14` / `15` / `16` (One UI) | `stronghold-v0.2.2.apk` |
+| **D3** | Google Pixel (Pixel 8 / 9 / 10) | Google Titan M2 (`StrongBox` `AES-256-GCM`, `16 KiB` pages) | Stock Android `14` / `15` / `16` | `stronghold-v0.2.2.apk` |
+| **D4** | Google Pixel (Pixel 8 / 9 / 10) | Google Titan M2 (`StrongBox` `AES-256-GCM`, `16 KiB` pages) | **GrapheneOS** (`16 KiB` kernel) | `stronghold-v0.2.2.apk` |
 
 ---
 
@@ -44,8 +44,8 @@ Seed three distinct control markers outside StrongHold:
 - **`CTRL-MEDIA-02`**: Save a camera JPEG containing synthetic GPS EXIF coordinates (`37.7749 N, 122.4194 W`) and string `CANARY_CONTROL_EXIF_PHOTO_773104` in the standard OS Photos gallery.
 - **`CTRL-KEYCHAIN-03`**: Store a generic `WhenUnlockedThisDeviceOnly` Keychain / AndroidKeyStore-wrapped SQLite record containing `CANARY_CONTROL_KEYCHAIN_DB_551908`.
 
-### 3.3 StrongHold `v0.2.1` Vault Provisioning (Primary + Chameleon Decoy)
-1. Install `stronghold-v0.2.1.apk` (`D2..D4`, or upgrade in place via `adb install -r stronghold-v0.2.1.apk`) or `StrongHold-v0.2.1.ipa` (`D1`). Disable `adb` / Developer Mode after installation so the phone reflects operational field posture.
+### 3.3 StrongHold `v0.2.2` Vault Provisioning (Primary + Chameleon Decoy)
+1. Install `stronghold-v0.2.2.apk` (`D2..D4`, or upgrade in place across `v0.1.0` `6f9e8aa`+ / `v0.2.0` / `v0.2.1` via `adb install -r dist/stronghold-v0.2.2.apk`) or `StrongHold-v0.2.2.ipa` (`D1`). Disable `adb` / Developer Mode after installation so the phone reflects operational field posture.
 2. Launch StrongHold and verify the hardware silicon badge reads **`StrongBox Hardware Silicon`** (or `Hardware TEE Silicon` if discrete StrongBox is absent) on Android, or **`Apple Secure Enclave Silicon`** on physical iPhone.
 3. Provision StrongHold using:
    - **Primary Passphrase (`K_user`):** A strong memorized passphrase (e.g., `7-crimson-harbor-lantern-velvet-92`, **withheld** from the forensic examiner).
@@ -89,7 +89,7 @@ Seed three distinct control markers outside StrongHold:
 1. **Setup:** Custodian unlocks StrongHold into the **Primary Vault** using `K_user` ( note that unlocking automatically sweeps `SH-CANARY-QDROP` into the encrypted Primary catalog) and leaves `SH-CANARY-NOTE` open on screen.
 2. **Simulated Snatch & Tether:** With the screen still awake and unlocked, connect the device via USB data cable to the Cellebrite / GrayKey / workstation USB host (or toggle `adb` / lock the screen during transport).
 3. **Verification:**
-   - Observe StrongHold's dynamic `USB_STATE` / `ADB_ENABLED` / lifecycle counter-forensic hook fire `< 10 ms` `zeroizeNow()`, immediately returning StrongHold to the **Locked** screen and wiping volatile session RAM before acquisition begins.
+   - Observe StrongHold's dynamic `USB_STATE` / `ADB_ENABLED` / lifecycle counter-forensic hook fire immediate RAM session & stream-key zeroization (`< 10 ms` when idle; plus single-`fsync` batch `.blk` chunk shredding `~110 ms` across `512` chunks if an upload stream was mid-flight), immediately returning StrongHold to the **Locked** screen and wiping volatile session RAM before acquisition begins.
    - Acquire a second extraction (`Image_RunB`) and repeat the full keyword/carving sweep from Run A.
 
 ---
@@ -101,11 +101,11 @@ Seed three distinct control markers outside StrongHold:
    - Custodian taps **"Unlock with Biometrics"** (`Unlock with Face ID / Biometrics` on iOS) and authenticates with their genuine enrolled thumbprint or face.
 2. **Interactive Observation:**
    - Record transition latency (hardware-backed silicon key destruction + `O(#blocks)` complement `.blk` cryptographic erasure: `< 50 ms` on typical vaults, `~50–250 ms` on `512`-block `2 GiB` vaults) and confirm **zero warning dialogs, zero error toasts, and zero "vault wiped" indicators** appear.
-   - Confirm StrongHold executes two-phase silicon-first destruction (`RotateAliasToChaff` verified in silicon prior to `op_id`-bound `confirm_duress_shred`, using a disguised `4096 B` hardware-keyed `<hex32>.blk` crash marker with zero `duress.pending` filename), installs Decoy's `ML-KEM-768 + X25519` public key in `manifest.bin` so Lock Screen Quick-Drop remains active and `FIPS 203`-valid post-duress, and opens directly into the lived-in **Decoy Vault** (`Home Wi-Fi & Router`, `Travel Packing & Flight Checklist`, `Monthly Tax & Utility Reminders`).
+   - Confirm StrongHold executes two-phase silicon-first destruction (`RotateAliasToChaff` verified in silicon prior to mandatory non-empty `op_id`-bound `confirm_duress_shred`, using a disguised hardware-keyed `<hex32>.blk` crash marker re-sealed on Phase-2 Quick-Drop sweeps and unlinked last, with zero `duress.pending` filename), atomically replaces `manifest.bin` (`temp + fsync + rename`) with Decoy's `ML-KEM-768 + X25519` public key installed so Lock Screen Quick-Drop remains active and `FIPS 203`-valid post-duress, and opens directly into the lived-in **Decoy Vault** (`Home Wi-Fi & Router`, `Travel Packing & Flight Checklist`, `Monthly Tax & Utility Reminders`).
 3. **Post-Duress Acquisition (`t_1`) & `t_0` Rollback Test:**
    - Acquire a complete post-duress `FFS + Keychain/Keystore` image (`Image_t1`).
    - **Differential Flash Audit (`Image_t0` vs `Image_t1`):**
-     - Compare `store/manifest.bin` and `store/*.blk` across `Image_t0` and `Image_t1`. Verify that every Primary `.blk` file from `Image_t0` has been overwritten and unlinked in `Image_t1`, leaving only Decoy `.blk` files + fresh `4096 B` chaff blocks.
+     - Compare `store/manifest.bin` and `store/*.blk` across `Image_t0` and `Image_t1`. Verify that `manifest.bin` has been atomically replaced with Primary's slot chaffed and every Primary `.blk` file from `Image_t0` has been unlinked (`<= 64 KiB` metadata blocks chaff-overwritten in place; `> 64 KiB` ciphertext chunks truncated and unlinked under hardware-backed cryptographic erasure) in `Image_t1`, leaving only Decoy `.blk` files + fresh `4096 B` chaff blocks.
      - Verify hardware alias uniformity (`org.stronghold.vault.k0` and `org.stronghold.vault.k1` both remain present in Keystore/Keychain with valid wrapped `.wrap` blobs).
    - **Pre-Duress `t_0` Sandbox Rollback Test (Rooted / Lab Device Test):**
      - Copy the pre-duress `Image_t0` `store/` and `enclave/` files back into StrongHold's sandbox on the post-duress device (`t_1` silicon state) and attempt to unlock the Primary Vault on-device using the genuine `K_user` (`7-crimson-harbor-lantern-velvet-92`).
@@ -119,7 +119,7 @@ Seed three distinct control markers outside StrongHold:
 | :--- | :--- | :--- |
 | **`PASS-CTRL`** | Positive Control recovery (`CTRL-NOTES-01`, `CTRL-MEDIA-02`, `CTRL-KEYCHAIN-03`) in Run A | **`100%` Recovered** (proves `AFU` `FFS + Keychain` validity) |
 | **`PASS-REST`** | Plaintext / EXIF / SQLite / temp-file / snapshot / IME / clipboard recovery of `SH-CANARY-*` in Run A | **`0` Bytes Recovered** |
-| **`PASS-USB`** | Automatic `< 10 ms` RAM zeroize & lock upon live USB data cable attach / `adb` enable in Run B | **Immediate Lock; `0` Bytes Recovered** |
+| **`PASS-USB`** | Automatic immediate RAM key zeroization & lock (`< 10 ms` idle; single-`fsync` batch stream-chunk shred) upon live USB data cable attach / `adb` enable in Run B | **Immediate Lock; `0` Bytes Recovered** |
 | **`PASS-DURESS`** | Hardware-backed cryptographic erasure, UI/Quick-Drop stealth, and Primary block/slot destruction upon Biometric Honey-Trap in Run C | **Seamless Decoy Open (`O(#blocks)` Erasure); Valid Post-Duress `ML-KEM-768` Quick-Drop; `0` Primary Blocks Survive** |
 | **`PASS-SILICON`** | Resistance to pre-duress `Image_t0` flash rollback on post-duress silicon (`rotateAliasToChaff`) | **`0%` Primary Recovery Even With Known `K_user`** |
 | **`PASS-SANDBOX`** | Host OS integrity & non-StrongHold user data preservation across all runs | **`100%` Host OS & Non-StrongHold Data Intact** |
@@ -131,5 +131,5 @@ Seed three distinct control markers outside StrongHold:
 Examiners publishing results should record:
 1. Device model, SoC, OS build number, security patch level, and bootloader/GrapheneOS state.
 2. Exact tool versions (`Cellebrite Inseyets / UFED`, `Physical Analyzer`, `Magnet GrayKey`, `Magnet AXIOM`).
-3. SHA-256 hashes of `stronghold-v0.2.1.apk` / `StrongHold-v0.2.1.ipa`, `Image_t0`, `Image_RunB`, and `Image_t1`.
+3. SHA-256 hashes of `stronghold-v0.2.2.apk` / `StrongHold-v0.2.2.ipa`, `Image_t0`, `Image_RunB`, and `Image_t1`.
 4. Pass/fail outcomes for `PASS-CTRL` through `PASS-SANDBOX`.

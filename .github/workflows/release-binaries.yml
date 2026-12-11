@@ -21,6 +21,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Verify workspace compiles under declared MSRV 1.88.0
         run: |
@@ -33,6 +35,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install pinned Rust toolchain from rust-toolchain.toml
         uses: dtolnay/rust-toolchain@master
@@ -45,10 +49,12 @@ jobs:
           curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
-      - name: Run unified verification gate (fmt, clippy, debug+release tests, clean-room, Lean Audit.lean)
+      - name: Run unified verification gate (fmt, clippy, debug+release tests, iOS static, clean-room, Lean Audit.lean)
         env:
           CLEAN_ROOM_DENYLIST: ${{ secrets.CLEAN_ROOM_DENYLIST }}
-        run: ./scripts/verify.sh
+          CLEAN_ROOM_ALLOW_NO_DENYLIST: ${{ secrets.CLEAN_ROOM_DENYLIST == '' && '1' || '0' }}
+          VERIFY_ALLOW_NOT_RUN: "apk,ios-lib"
+        run: ./scripts/verify.sh --force
 
       - name: Upload generated VERIFY_STATUS.md
         if: always()
@@ -63,6 +69,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -89,27 +97,29 @@ jobs:
       - name: Install pinned cargo-ndk 4.1.2
         run: cargo install cargo-ndk --version 4.1.2 --locked
 
-      - name: Prepare Release Signing Keystore (fail closed on tags)
+      - name: Prepare & Build Signed Release APK (production keystore restricted strictly to refs/tags/v*)
         env:
-          JKS_B64: ${{ secrets.STRONGHOLD_RELEASE_JKS_B64 }}
-          KS_PASS: ${{ secrets.STRONGHOLD_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.STRONGHOLD_KEY_ALIAS }}
-          KEY_PASS: ${{ secrets.STRONGHOLD_KEY_PASSWORD }}
+          JKS_B64: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.STRONGHOLD_RELEASE_JKS_B64 || '' }}
+          KS_PASS: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.STRONGHOLD_KEYSTORE_PASSWORD || '' }}
+          KEY_ALIAS: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.STRONGHOLD_KEY_ALIAS || '' }}
+          KEY_PASS: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.STRONGHOLD_KEY_PASSWORD || '' }}
         run: |
+          set -euo pipefail
           umask 077
           mkdir -p .signing dist
-          if [[ -n "$JKS_B64" ]]; then
+          cleanup_signing() { rm -rf .signing; }
+          trap cleanup_signing EXIT
+
+          if [[ "$GITHUB_REF" == refs/tags/v* && -n "$JKS_B64" ]]; then
             : "${KS_PASS:?Missing STRONGHOLD_KEYSTORE_PASSWORD}"
             : "${KEY_ALIAS:?Missing STRONGHOLD_KEY_ALIAS}"
             : "${KEY_PASS:?Missing STRONGHOLD_KEY_PASSWORD}"
             printf '%s' "$JKS_B64" | base64 -d > .signing/stronghold-release.jks
-            {
-              echo "STRONGHOLD_KEYSTORE_PATH=$PWD/.signing/stronghold-release.jks"
-              echo "STRONGHOLD_KEYSTORE_PASSWORD=$KS_PASS"
-              echo "STRONGHOLD_KEY_ALIAS=$KEY_ALIAS"
-              echo "STRONGHOLD_KEY_PASSWORD=$KEY_PASS"
-              echo "CHECK_RELEASE_CERT=1"
-            } >> "$GITHUB_ENV"
+            export STRONGHOLD_KEYSTORE_PATH="$PWD/.signing/stronghold-release.jks"
+            export STRONGHOLD_KEYSTORE_PASSWORD="$KS_PASS"
+            export STRONGHOLD_KEY_ALIAS="$KEY_ALIAS"
+            export STRONGHOLD_KEY_PASSWORD="$KEY_PASS"
+            echo "CHECK_RELEASE_CERT=1" >> "$GITHUB_ENV"
           elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             echo "::error::Release signing secrets missing on tag $GITHUB_REF; refusing to mint a throwaway signing identity."
             exit 1
@@ -124,37 +134,34 @@ jobs:
               -storepass "$EPH" \
               -keypass "$EPH" \
               -dname "CN=CI Ephemeral Test Build (Not For Release)"
-            {
-              echo "STRONGHOLD_KEYSTORE_PATH=$PWD/.signing/stronghold-release.jks"
-              echo "STRONGHOLD_KEYSTORE_PASSWORD=$EPH"
-              echo "STRONGHOLD_KEY_ALIAS=ci-ephemeral"
-              echo "STRONGHOLD_KEY_PASSWORD=$EPH"
-              echo "CHECK_RELEASE_CERT=0"
-            } >> "$GITHUB_ENV"
+            export STRONGHOLD_KEYSTORE_PATH="$PWD/.signing/stronghold-release.jks"
+            export STRONGHOLD_KEYSTORE_PASSWORD="$EPH"
+            export STRONGHOLD_KEY_ALIAS="ci-ephemeral"
+            export STRONGHOLD_KEY_PASSWORD="$EPH"
+            echo "CHECK_RELEASE_CERT=0" >> "$GITHUB_ENV"
           fi
 
-      - name: Build Signed Release APK
-        run: |
-          cd mobile/android
-          ./gradlew assembleRelease --no-daemon
+          (cd mobile/android && ./gradlew assembleRelease --no-daemon)
 
       - name: Audit APK (16 KiB ELF PT_LOAD, zipalign -P 16, exact 3-permission allowlist, cert pin, clean-room)
         env:
           CLEAN_ROOM_DENYLIST: ${{ secrets.CLEAN_ROOM_DENYLIST }}
+          CLEAN_ROOM_ALLOW_NO_DENYLIST: ${{ secrets.CLEAN_ROOM_DENYLIST == '' && '1' || '0' }}
         run: |
+          VER="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Cargo.toml | head -n 1)"
           APK_SRC="mobile/android/app/build/outputs/apk/release/app-release.apk"
-          cp "$APK_SRC" dist/stronghold-v0.2.1.apk
-          (cd dist && sha256sum stronghold-v0.2.1.apk > stronghold-v0.2.1.apk.sha256)
-          ./scripts/check-apk.sh dist/stronghold-v0.2.1.apk
+          cp "$APK_SRC" "dist/stronghold-v${VER}.apk"
+          (cd dist && sha256sum "stronghold-v${VER}.apk" > "stronghold-v${VER}.apk.sha256")
+          ./scripts/check-apk.sh "dist/stronghold-v${VER}.apk"
           ./scripts/check-clean-room.sh
 
       - name: Upload Android Release APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: stronghold-v0.2.1-android-apk
+          name: stronghold-android-apk
           path: |
-            dist/stronghold-v0.2.1.apk
-            dist/stronghold-v0.2.1.apk.sha256
+            dist/stronghold-v*.apk
+            dist/stronghold-v*.apk.sha256
 
   ios-ipa:
     name: iOS Sideloadable IPA (Xcode 16 / macos-15)
@@ -162,6 +169,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Select Xcode 16
         run: |
@@ -191,10 +200,11 @@ jobs:
           cp target/aarch64-apple-ios/release/libstronghold_ffi.a dist/ios/iphoneos/libstronghold_ffi.a
           cp target/aarch64-apple-ios-sim/release/libstronghold_ffi.a dist/ios/iphonesimulator/libstronghold_ffi.a
           cp mobile/ios/Sources/CStrongHoldFfi/include/stronghold_ffi.h dist/ios/stronghold_ffi.h
-          python3 scripts/audit-native.py dist/ios/libstronghold_ffi.a dist/ios/iphoneos/libstronghold_ffi.a dist/ios/iphonesimulator/libstronghold_ffi.a
+          python3 -I -B scripts/audit-native.py dist/ios/libstronghold_ffi.a dist/ios/iphoneos/libstronghold_ffi.a dist/ios/iphonesimulator/libstronghold_ffi.a
 
-      - name: Generate Xcode Project & Build StrongHold-v0.2.1.ipa (AltStore / SideStore / Sideloadly)
+      - name: Generate Xcode Project & Build StrongHold IPA (AltStore / SideStore / Sideloadly)
         run: |
+          VER="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Cargo.toml | head -n 1)"
           cd mobile/ios
           xcodegen generate
 
@@ -210,14 +220,14 @@ jobs:
             build
 
           APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/StrongHold.app"
-          python3 ../../scripts/audit-native.py "$APP_PATH/StrongHold"
+          python3 -I -B ../../scripts/audit-native.py "$APP_PATH/StrongHold"
           codesign --force --deep --sign - "$APP_PATH"
 
           rm -rf build/Payload
           mkdir -p build/Payload ../../dist
           cp -R "$APP_PATH" build/Payload/StrongHold.app
-          (cd build && { ditto -c -k --sequesterRsrc --keepParent Payload ../../../dist/StrongHold-v0.2.1.ipa || zip -qry ../../../dist/StrongHold-v0.2.1.ipa Payload; })
-          (cd ../../dist && shasum -a 256 StrongHold-v0.2.1.ipa > StrongHold-v0.2.1.ipa.sha256)
+          (cd build && { ditto -c -k --sequesterRsrc --keepParent Payload "../../../dist/StrongHold-v${VER}.ipa" || zip -qry "../../../dist/StrongHold-v${VER}.ipa" Payload; })
+          (cd ../../dist && shasum -a 256 "StrongHold-v${VER}.ipa" > "StrongHold-v${VER}.ipa.sha256")
 
       - name: Verify iOS Simulator Build Compiles Cleanly
         run: |
@@ -234,10 +244,10 @@ jobs:
       - name: Upload iOS Release IPA Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: StrongHold-v0.2.1-ios-ipa
+          name: StrongHold-ios-ipa
           path: |
-            dist/StrongHold-v0.2.1.ipa
-            dist/StrongHold-v0.2.1.ipa.sha256
+            dist/StrongHold-v*.ipa
+            dist/StrongHold-v*.ipa.sha256
 
   publish-github-release:
     name: Attach Binaries to Tagged Release
@@ -250,13 +260,13 @@ jobs:
       - name: Download Android APK
         uses: actions/download-artifact@v4
         with:
-          name: stronghold-v0.2.1-android-apk
+          name: stronghold-android-apk
           path: release-assets
 
       - name: Download iOS IPA
         uses: actions/download-artifact@v4
         with:
-          name: StrongHold-v0.2.1-ios-ipa
+          name: StrongHold-ios-ipa
           path: release-assets
 
       - name: Publish Release Assets

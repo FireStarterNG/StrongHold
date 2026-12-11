@@ -1,10 +1,14 @@
 /target/
 /dist/
+.dist-stage-*
 .signing/
 .gradle-user-home/
 .offload.lock
+.last-verified-manifest.json
 VERIFY_STATUS.md
 formal/.lake/
+__pycache__/
+*.py[cod]
 *.log
 mobile/android/.gradle/
 mobile/android/build/

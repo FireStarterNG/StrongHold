@@ -3,12 +3,14 @@
 //! Post-Quantum Quick-Drop sweeper, and `.shvault` PQ dead-drop archive support.
 
 pub mod base64;
+#[cfg(test)]
+mod duress_regressions;
 pub mod exif;
 pub mod shvault;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{Read as _, Seek as _, SeekFrom};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -22,13 +24,13 @@ use stronghold_crypto::{
     PqSigningKeypair, derive_subkey,
 };
 use stronghold_store::{
-    CompartmentRole, ItemKind, ItemSummary, MAX_IN_RAM_GET_BYTES, MAX_ITEM_PAYLOAD_BYTES,
-    ManifestHeader, OpenedQuickDrop, PAGE_BYTES, PAGE_DATA_CAP, QuickDropChunkedV2,
+    CHUNK_PLAIN_MAX, CompartmentRole, ItemKind, ItemSummary, MAX_IN_RAM_GET_BYTES,
+    MAX_ITEM_PAYLOAD_BYTES, ManifestHeader, OpenedQuickDrop, PAGE_BYTES, QuickDropChunkedV2,
     QuickDropPayload, STREAM_CHUNK_PLAIN_MAX, SlotPayload, StoreError, VaultCatalog, block_path,
     decode_pages, encode_pages, hex_decode_16, hex_encode_16, list_block_ids,
     read_bounded_payload_block, seal_quick_drop_block, seal_quick_drop_chunked_v2,
-    shred_and_unlink, shred_complement_blocks, sweep_stale_temp_files, try_open_quick_drop_block,
-    verify_first_page_only, verify_page_at_index, write_synced,
+    shred_and_unlink, shred_block_ids, shred_complement_blocks, sweep_stale_temp_files,
+    try_open_quick_drop_block, verify_first_page_only, write_synced,
 };
 
 pub use base64::{b64_decode, b64_encode};
@@ -42,6 +44,7 @@ const LEGACY_DURESS_PENDING_FILENAME: &str = "duress.pending";
 const MAX_CONCURRENT_STREAMS: usize = 4;
 const SEARCH_PREFIX_CAP_BYTES: usize = 16_384;
 const META_PREVIEW_CAP_BYTES: usize = 32_768;
+const MAX_DURESS_MARKER_BYTES: usize = 4 * 1024 * 1024;
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -181,6 +184,7 @@ struct ColdBootDuressRecovery {
 struct PendingDuressState {
     op_id: [u8; 16],
     marker_block_id: [u8; 16],
+    marker_key: Key32,
     primary_slot_to_shred: usize,
     primary_alias_to_rotate: u8,
     vault_id: [u8; 32],
@@ -302,15 +306,40 @@ pub fn verify_prepared_item_blake3(
     Ok(hex_encode_32(digest.as_bytes()))
 }
 
-fn abort_and_shred_stream(mut stream: ActiveUploadStream) {
+fn extract_and_zeroize_stream(mut stream: ActiveUploadStream) -> (PathBuf, Vec<[u8; 16]>) {
     let store_dir = std::mem::take(&mut stream.store_dir);
     let written_blocks = std::mem::take(&mut stream.written_blocks);
     stream.zeroize();
     drop(stream);
+    (store_dir, written_blocks)
+}
 
+fn abort_and_shred_stream(stream: ActiveUploadStream) {
+    let (store_dir, written_blocks) = extract_and_zeroize_stream(stream);
+    if !written_blocks.is_empty() {
+        let mut rng = OsCsprng;
+        let _ = shred_block_ids(&store_dir, &written_blocks, &mut rng);
+    }
+}
+
+fn abort_and_shred_all_streams(active: BTreeMap<[u8; 16], ActiveUploadStream>) {
+    if active.is_empty() {
+        return;
+    }
+    let mut batches: Vec<(PathBuf, Vec<[u8; 16]>)> = Vec::with_capacity(active.len());
+    for (_, stream) in active {
+        let (dir, blocks) = extract_and_zeroize_stream(stream);
+        if !blocks.is_empty() {
+            if let Some((_, existing)) = batches.iter_mut().find(|(d, _)| *d == dir) {
+                existing.extend_from_slice(&blocks);
+            } else {
+                batches.push((dir, blocks));
+            }
+        }
+    }
     let mut rng = OsCsprng;
-    for blk_id in &written_blocks {
-        let _ = shred_and_unlink(&block_path(&store_dir, blk_id), &mut rng);
+    for (dir, blocks) in batches {
+        let _ = shred_block_ids(&dir, &blocks, &mut rng);
     }
 }
 
@@ -344,6 +373,7 @@ pub struct StrongHoldEngine {
     pending_duress: Option<PendingDuressState>,
     pending_duress_recovery: Option<ColdBootDuressRecovery>,
     active_streams: BTreeMap<[u8; 16], ActiveUploadStream>,
+    unlock_ticket: u64,
 }
 
 impl Default for StrongHoldEngine {
@@ -378,7 +408,13 @@ impl StrongHoldEngine {
             pending_duress: None,
             pending_duress_recovery: None,
             active_streams: BTreeMap::new(),
+            unlock_ticket: 0,
         }
+    }
+
+    const fn bump_unlock_ticket(&mut self) -> u64 {
+        self.unlock_ticket = self.unlock_ticket.wrapping_add(1);
+        self.unlock_ticket
     }
 
     /// Returns the monotonic `session_id` of the currently unlocked session, or `None` if locked.
@@ -448,6 +484,7 @@ impl StrongHoldEngine {
         mut hw_secrets: [Option<[u8; 32]>; 2],
         rng: &mut dyn Csprng,
     ) -> Result<(VaultStatus, HardwareDirective), CoreError> {
+        let _ = self.bump_unlock_ticket();
         self.set_storage_root(root);
         let detect_res = self.detect_cold_boot_duress_marker(&hw_secrets, rng);
         for slot in &mut hw_secrets {
@@ -486,14 +523,16 @@ impl StrongHoldEngine {
         self.pending_duress.is_some() || self.pending_duress_recovery.is_some()
     }
 
-    /// Synchronously wipes and drops all unlocked keys, pending unwrapped duress credentials, active
-    /// upload streams (zeroizing stream keys/buffers FIRST before unlinking partial `.blk` chunks),
-    /// catalog strings, and PQ keypairs in `< 10 ms`.
+    /// Synchronously zeroizes and drops all unlocked session keys, pending unwrapped duress
+    /// credentials, catalog strings, PQ keypairs, and active upload stream keys/buffers in RAM
+    /// first (`< 10 ms` when idle), then batch-shreds any uncommitted upload `.blk` chunks with a
+    /// single directory `fsync` (`~110 ms` across a `512`-chunk `2 GiB` in-flight stream).
     ///
     /// If an uncommitted live `pending_duress` state was staged in Phase 1, its secret `SlotPayload`
     /// is zeroized while retaining the non-secret `ColdBootDuressRecovery` fence so Primary unlock
     /// and Quick-Drop remain blocked until `confirm_duress_shred` completes.
     pub fn lock_and_zeroize(&mut self) {
+        let _ = self.bump_unlock_ticket();
         if let Some(mut sess) = self.session.take() {
             sess.zeroize();
         }
@@ -507,9 +546,7 @@ impl StrongHoldEngine {
             pending.zeroize();
         }
         let active = std::mem::take(&mut self.active_streams);
-        for (_, stream) in active {
-            abort_and_shred_stream(stream);
-        }
+        abort_and_shred_all_streams(active);
     }
 
     /// Returns current UI status (`0` compartment-role leakage).
@@ -775,6 +812,7 @@ impl StrongHoldEngine {
         write_chaff_blocks(&store_dir, 2, rng)?;
         write_synced(&mpath, hdr.as_bytes())?;
 
+        let _ = self.bump_unlock_ticket();
         self.session = Some(UnlockedSession {
             session_id: next_session_id(),
             role: CompartmentRole::Primary,
@@ -816,6 +854,7 @@ impl StrongHoldEngine {
         rng: &mut dyn Csprng,
     ) -> Result<(VaultStatus, HardwareDirective), CoreError> {
         self.lock_and_zeroize();
+        let _ = self.bump_unlock_ticket();
         let mpath = self.manifest_path()?;
         if !mpath.is_file() {
             zeroize_hw_pair(&mut hw_secrets);
@@ -870,19 +909,20 @@ impl StrongHoldEngine {
     /// Returns [`CoreError`] if storage is unconfigured or uninitialized.
     pub fn prepare_passphrase_unlock(
         &mut self,
-    ) -> Result<(PathBuf, ManifestHeader, bool), CoreError> {
+    ) -> Result<(PathBuf, ManifestHeader, bool, u64), CoreError> {
         self.prepare_passphrase_unlock_with_hw(&[None, None])
     }
 
     /// Hardware-aware variant of [`Self::prepare_passphrase_unlock`] checking for any disguised
-    /// hardware-keyed pending duress marker `.blk` before out-of-lock KDF evaluation.
+    /// hardware-keyed pending duress marker `.blk` before out-of-lock KDF evaluation and issuing
+    /// a monotonic `unlock_ticket`.
     ///
     /// # Errors
     /// Returns [`CoreError`] if storage is unconfigured or uninitialized.
     pub fn prepare_passphrase_unlock_with_hw(
         &mut self,
         hw_secrets: &[Option<[u8; 32]>; 2],
-    ) -> Result<(PathBuf, ManifestHeader, bool), CoreError> {
+    ) -> Result<(PathBuf, ManifestHeader, bool, u64), CoreError> {
         let mut rng = OsCsprng;
         self.lock_and_zeroize();
         let root = self
@@ -899,22 +939,29 @@ impl StrongHoldEngine {
             || self.has_duress_pending();
         let raw = fs::read(&mpath).map_err(|_| StoreError::Io)?;
         let hdr = ManifestHeader::from_bytes(&raw)?;
-        Ok((root, hdr, had_interrupted_duress))
+        let ticket = self.bump_unlock_ticket();
+        Ok((root, hdr, had_interrupted_duress, ticket))
     }
 
-    /// Installs an unwrapped passphrase compartment only if storage root and vault ID still match.
+    /// Installs an unwrapped passphrase compartment only if `expected_ticket`, storage root, and
+    /// vault ID still match, checking all preconditions before calling [`Self::lock_and_zeroize`]
+    /// so a slower KDF worker can never clobber a newer session.
     ///
     /// # Errors
-    /// Returns [`CoreError`] if storage changed, interrupted duress forbids Primary, or I/O fails.
+    /// Returns [`CoreError`] if the ticket is stale, storage changed, interrupted duress forbids
+    /// Primary, or I/O fails.
     pub fn complete_passphrase_unlock(
         &mut self,
         expected_root: &Path,
         expected_vault_id: &[u8; 32],
         had_interrupted_duress: bool,
+        expected_ticket: u64,
         hw_secrets: &[Option<[u8; 32]>; 2],
         unwrapped: stronghold_store::UnwrappedCompartment,
     ) -> Result<(VaultStatus, HardwareDirective), CoreError> {
-        self.lock_and_zeroize();
+        if self.unlock_ticket != expected_ticket {
+            return Err(CoreError::Unauthorized);
+        }
         if self.storage_root.as_deref() != Some(expected_root) {
             return Err(CoreError::Unauthorized);
         }
@@ -933,6 +980,7 @@ impl StrongHoldEngine {
         if pending_now && unwrapped.payload.role == CompartmentRole::Primary {
             return Err(CoreError::Unauthorized);
         }
+        self.lock_and_zeroize();
         self.finish_unlock(
             &hdr,
             unwrapped.slot_index,
@@ -1016,6 +1064,7 @@ impl StrongHoldEngine {
         rng: &mut dyn Csprng,
     ) -> Result<(VaultStatus, HardwareDirective), CoreError> {
         self.lock_and_zeroize();
+        let _ = self.bump_unlock_ticket();
         let mpath = self.manifest_path()?;
         if !mpath.is_file() {
             return Err(CoreError::NotInitialized);
@@ -1070,6 +1119,7 @@ impl StrongHoldEngine {
                     &pq_kem,
                     &mut catalog,
                     None,
+                    &mut |_| true,
                     rng,
                 );
 
@@ -1097,13 +1147,34 @@ impl StrongHoldEngine {
                 let decoy_catalog =
                     VaultCatalog::load_from_disk(&store_dir, &vid, &payload.index_block_id, &vmk)
                         .unwrap_or_else(|_| VaultCatalog::new());
-                let decoy_live_blocks: Vec<[u8; 16]> = decoy_catalog
-                    .live_block_set(payload.index_block_id)
-                    .into_iter()
-                    .collect();
+                let decoy_catalog_blocks = decoy_catalog.live_block_set(payload.index_block_id);
 
                 let decoy_pq_kem = PqKemKeypair::from_seed(&payload.pq_kem_seed);
                 let decoy_qdrop_pk_bytes = decoy_pq_kem.public_key().to_bytes()?.to_vec();
+
+                // On a post-duress vault the manifest already advertises Decoy's Quick-Drop key, so
+                // drops sealed while locked are addressed to Decoy but stay outside its catalog until
+                // Phase 2 sweeps them. Pin them in the crash marker, otherwise an interrupted unlock
+                // (process death or `lock_and_zeroize` before Phase 2) lets the recovery path shred
+                // drops the user has never seen. Skipped on a first duress, where the manifest still
+                // carries Primary's key and no block can be addressed to Decoy.
+                let pending_drop_blocks = if hdr
+                    .quick_drop_public_key()
+                    .is_ok_and(|pk| &pk == decoy_pq_kem.public_key())
+                {
+                    pending_quick_drop_block_ids(
+                        &store_dir,
+                        &vid,
+                        &decoy_pq_kem,
+                        &decoy_catalog_blocks,
+                    )
+                } else {
+                    BTreeSet::new()
+                };
+                let decoy_live_blocks: Vec<[u8; 16]> = decoy_catalog_blocks
+                    .union(&pending_drop_blocks)
+                    .copied()
+                    .collect();
 
                 let primary_slot_to_shred = 1usize.saturating_sub(unlocked_slot_index);
                 let primary_slot_u8 = u8::try_from(primary_slot_to_shred)
@@ -1139,7 +1210,7 @@ impl StrongHoldEngine {
                     &vid,
                 )?;
 
-                let marker = DuressPendingRecord {
+                let mut marker = DuressPendingRecord {
                     version: 2,
                     op_id,
                     primary_slot_index: primary_slot_u8,
@@ -1148,14 +1219,28 @@ impl StrongHoldEngine {
                     decoy_live_blocks,
                     decoy_qdrop_pk_bytes,
                 };
-                write_duress_marker_block(
+                let mut marker_written = write_duress_marker_block(
                     &store_dir,
                     &vid,
                     &marker_block_id,
                     &marker_key,
                     &marker,
                     rng,
-                )?;
+                );
+                if marker_written.is_err() && !pending_drop_blocks.is_empty() {
+                    // Pending drops must never make Phase 1 fail (4 MiB marker bound): fall back
+                    // to the catalog-only keep list, which is what Phase 1 wrote before.
+                    marker.decoy_live_blocks = decoy_catalog_blocks.iter().copied().collect();
+                    marker_written = write_duress_marker_block(
+                        &store_dir,
+                        &vid,
+                        &marker_block_id,
+                        &marker_key,
+                        &marker,
+                        rng,
+                    );
+                }
+                marker_written?;
                 if let Some(prev_id) = previous_marker
                     && prev_id != marker_block_id
                 {
@@ -1166,6 +1251,7 @@ impl StrongHoldEngine {
                 self.pending_duress = Some(PendingDuressState {
                     op_id,
                     marker_block_id,
+                    marker_key,
                     primary_slot_to_shred,
                     primary_alias_to_rotate,
                     vault_id: vid,
@@ -1204,46 +1290,38 @@ impl StrongHoldEngine {
     /// Testable RNG-injected Phase 2 duress confirmation entrypoint.
     ///
     /// # Errors
-    /// Returns [`CoreError`] if no duress operation is pending, `op_id` mismatches, or I/O fails.
+    /// Returns [`CoreError`] if no duress operation is pending, `op_id` is missing/mismatched, or I/O fails.
     pub fn confirm_duress_shred_with_rng(
         &mut self,
         op_id: Option<&str>,
         rng: &mut dyn Csprng,
     ) -> Result<VaultStatus, CoreError> {
-        let provided_op_id = match op_id.filter(|s| !s.is_empty()) {
-            Some(hex) => {
-                Some(hex_decode_16(hex).ok_or(CoreError::InvalidInput("duress_op_id_mismatch"))?)
-            }
-            None => None,
+        let expected_op_id = if let Some(pending) = &self.pending_duress {
+            pending.op_id
+        } else if let Some(rec) = &self.pending_duress_recovery {
+            rec.record.op_id
+        } else {
+            return Err(CoreError::InvalidInput("no_duress_pending"));
         };
 
-        if let Some(pending) = &self.pending_duress
-            && let Some(expected) = provided_op_id
-            && expected != pending.op_id
-        {
-            return Err(CoreError::InvalidInput("duress_op_id_mismatch"));
-        }
-        if self.pending_duress.is_none()
-            && let Some(rec) = &self.pending_duress_recovery
-            && let Some(expected) = provided_op_id
-            && expected != rec.record.op_id
-        {
+        let raw_op_id = op_id
+            .filter(|s| !s.is_empty())
+            .ok_or(CoreError::InvalidInput("duress_op_id_required"))?;
+        let provided_op_id =
+            hex_decode_16(raw_op_id).ok_or(CoreError::InvalidInput("duress_op_id_mismatch"))?;
+        if provided_op_id != expected_op_id {
             return Err(CoreError::InvalidInput("duress_op_id_mismatch"));
         }
 
+        let _ = self.bump_unlock_ticket();
         let store_dir = self.store_dir()?;
         let mpath = self.manifest_path()?;
 
-        // Abort and zeroize all active upload streams before Phase 2 flash erasure.
+        // Zeroize all active upload stream keys/buffers in RAM first, then batch-shred chunks.
         let active = std::mem::take(&mut self.active_streams);
-        for (_, stream) in active {
-            abort_and_shred_stream(stream);
-        }
+        abort_and_shred_all_streams(active);
 
-        if let Some(pending) = self.pending_duress.take() {
-            if let Some(mut stale_rec) = self.pending_duress_recovery.take() {
-                stale_rec.zeroize();
-            }
+        if let Some(pending) = self.pending_duress.as_mut() {
             if !mpath.is_file() {
                 return Err(CoreError::NotInitialized);
             }
@@ -1275,20 +1353,18 @@ impl StrongHoldEngine {
                 )?;
             }
 
-            // Sweep any pending Quick-Drop blocks encrypted to Decoy's ML-KEM-768+X25519 key
-            // (ignoring Primary Quick-Drops and `pending.marker_block_id`, which shred next).
-            sweep_quick_drops_into_catalog(
+            // Sweep any pending Quick-Drop blocks encrypted to Decoy's ML-KEM-768+X25519 key,
+            // re-sealing the crash marker whenever Decoy's live block set grows.
+            sweep_quick_drops_and_reseal_marker(
                 &store_dir,
-                &pending.vault_id,
-                &pending.payload.index_block_id,
+                pending,
                 &vmk,
                 &pq_kem,
                 &mut catalog,
-                Some(pending.marker_block_id),
                 rng,
             );
 
-            // 1. Atomically shred Primary slot & install Decoy's PQ Quick-Drop public key in manifest.bin
+            // 1. Replace manifest.bin via temp + fsync + rename, shredding Primary slot & installing Decoy's PQ Quick-Drop key
             hdr.shred_slot_and_set_qdrop_pk(
                 pending.primary_slot_to_shred,
                 pq_kem.public_key(),
@@ -1296,36 +1372,47 @@ impl StrongHoldEngine {
             )?;
             write_synced(&mpath, hdr.as_bytes())?;
 
-            // 2. Shred all complement .blk files (∉ LiveBlocks(Decoy), including marker_block_id) + sweep *.tmp.*
+            // 2. Shred all complement .blk files while keeping marker_block_id durable until the final unlink
+            let marker_block_id = pending.marker_block_id;
             let mut decoy_keep = catalog.live_block_set(pending.payload.index_block_id);
-            decoy_keep.remove(&pending.marker_block_id);
+            decoy_keep.insert(marker_block_id);
             let _ = shred_complement_blocks(&store_dir, &decoy_keep, rng)?;
-            let _ = shred_and_unlink(&block_path(&store_dir, &pending.marker_block_id), rng);
 
-            // 3. Re-seed 2 fresh CSPRNG chaff .blk files
+            // 3. Re-seed 2 fresh CSPRNG chaff .blk files, then shred & unlink the crash marker LAST
             write_chaff_blocks(&store_dir, 2, rng)?;
+            shred_and_unlink(&block_path(&store_dir, &marker_block_id), rng)?;
+
+            let hw_alias_index = pending.payload.hw_alias_index;
+            let vault_id = pending.vault_id;
+            let index_block_id = pending.payload.index_block_id;
+            let kdf_params = pending.kdf_params;
+
+            if let Some(mut taken) = self.pending_duress.take() {
+                taken.zeroize();
+            }
+            if let Some(mut stale_rec) = self.pending_duress_recovery.take() {
+                stale_rec.zeroize();
+            }
 
             // 4. Open UnlockedSession(Decoy)
             self.session = Some(UnlockedSession {
                 session_id: next_session_id(),
                 role: CompartmentRole::Decoy,
-                hw_alias_index: pending.payload.hw_alias_index,
-                vault_id: pending.vault_id,
-                index_block_id: pending.payload.index_block_id,
+                hw_alias_index,
+                vault_id,
+                index_block_id,
                 vmk,
                 catalog,
                 pq_kem,
                 pq_sig,
-                kdf_params: pending.kdf_params,
+                kdf_params,
             });
 
             return self.status();
         }
 
-        if let Some(mut recovery) = self.pending_duress_recovery.take() {
+        if let Some(recovery) = self.pending_duress_recovery.as_ref() {
             if !mpath.is_file() {
-                let _ = shred_and_unlink(&block_path(&store_dir, &recovery.marker_block_id), rng);
-                recovery.zeroize();
                 return Err(CoreError::NotInitialized);
             }
             let raw = fs::read(&mpath).map_err(|_| StoreError::Io)?;
@@ -1340,14 +1427,18 @@ impl StrongHoldEngine {
             }
             write_synced(&mpath, hdr.as_bytes())?;
 
+            let marker_block_id = recovery.marker_block_id;
             let mut keep: BTreeSet<[u8; 16]> =
                 recovery.record.decoy_live_blocks.iter().copied().collect();
             keep.insert(recovery.record.decoy_index_block_id);
-            keep.remove(&recovery.marker_block_id);
+            keep.insert(marker_block_id);
             let _ = shred_complement_blocks(&store_dir, &keep, rng)?;
-            let _ = shred_and_unlink(&block_path(&store_dir, &recovery.marker_block_id), rng);
             write_chaff_blocks(&store_dir, 2, rng)?;
-            recovery.zeroize();
+            shred_and_unlink(&block_path(&store_dir, &marker_block_id), rng)?;
+
+            if let Some(mut taken) = self.pending_duress_recovery.take() {
+                taken.zeroize();
+            }
             return self.status();
         }
 
@@ -1947,6 +2038,23 @@ impl StrongHoldEngine {
             .read_item_chunk(&store_dir, &sess.vault_id, &sess.vmk, &id, chunk_index)?)
     }
 
+    /// Verifies that the session owning `plan` is still active and that the target item still
+    /// exists in the in-RAM catalog with identical `chunk_blocks` and `size_bytes`.
+    #[must_use]
+    pub fn item_matches_verification_plan(&self, plan: &PreparedItemVerification) -> bool {
+        let Some(sess) = &self.session else {
+            return false;
+        };
+        if sess.session_id != plan.owner_session_id || sess.vault_id != plan.vault_id {
+            return false;
+        }
+        let Some(id) = hex_decode_16(&plan.summary.id) else {
+            return false;
+        };
+        sess.catalog
+            .item_matches_blocks_and_size(&id, &plan.chunk_blocks, plan.summary.size_bytes)
+    }
+
     /// Unwraps an item's `DEK` and chunk block list under a brief engine lock so full `2 GiB`
     /// `XChaCha20-Poly1305` + `BLAKE3` verification can execute outside the global mutex.
     ///
@@ -2080,74 +2188,146 @@ fn zeroize_hw_pair(pair: &mut [Option<[u8; 32]>; 2]) {
     }
 }
 
-fn verify_chunk_owned_by_dek(
+/// Returns `true` if page `0` of `<block_id>.blk` authenticates under `key` for its on-disk page
+/// count. Reads `4096 B`; never allocates or decrypts the rest of the block.
+fn block_first_page_authenticates(
     store_dir: &Path,
     vault_id: &[u8; 32],
-    chunk_id: &[u8; 16],
-    dek: &Key32,
-    expected_plain_len: u64,
+    block_id: &[u8; 16],
+    key: &Key32,
 ) -> bool {
-    if expected_plain_len > STREAM_CHUNK_PLAIN_MAX as u64 {
-        return false;
-    }
-    let expected_pages_u64 = if expected_plain_len == 0 {
-        1
-    } else {
-        expected_plain_len.div_ceil(PAGE_DATA_CAP as u64)
-    };
-    let Ok(total_pages) = u32::try_from(expected_pages_u64) else {
+    let Ok(mut f) = File::open(block_path(store_dir, block_id)) else {
         return false;
     };
-    let Ok(mut f) = File::open(block_path(store_dir, chunk_id)) else {
+    let Ok(file_len) = f.metadata().map(|m| m.len()) else {
         return false;
     };
-    let Ok(meta) = f.metadata() else {
+    if file_len < (PAGE_BYTES as u64) || !file_len.is_multiple_of(PAGE_BYTES as u64) {
+        return false;
+    }
+    let Ok(total_pages) = u32::try_from(file_len / (PAGE_BYTES as u64)) else {
         return false;
     };
-    if !meta.is_file() || meta.len() != expected_pages_u64 * (PAGE_BYTES as u64) {
+    let mut first_page = [0u8; PAGE_BYTES];
+    if f.read_exact(&mut first_page).is_err() {
         return false;
     }
-
-    let mut page_buf = [0u8; PAGE_BYTES];
-    if f.read_exact(&mut page_buf).is_err() {
-        return false;
-    }
-    let Ok(used_0) = verify_page_at_index(dek, vault_id, chunk_id, &page_buf, 0, total_pages)
-    else {
-        return false;
-    };
-    if total_pages == 1 {
-        return (used_0 as u64) == expected_plain_len;
-    }
-    if used_0 != PAGE_DATA_CAP {
-        return false;
-    }
-
-    let last_offset = (u64::from(total_pages) - 1) * (PAGE_BYTES as u64);
-    if f.seek(SeekFrom::Start(last_offset)).is_err() {
-        return false;
-    }
-    if f.read_exact(&mut page_buf).is_err() {
-        return false;
-    }
-    let Ok(used_last) = verify_page_at_index(
-        dek,
-        vault_id,
-        chunk_id,
-        &page_buf,
-        total_pages - 1,
-        total_pages,
-    ) else {
-        return false;
-    };
-    if used_last == 0 {
-        return false;
-    }
-    ((u64::from(total_pages) - 1) * (PAGE_DATA_CAP as u64)) + (used_last as u64)
-        == expected_plain_len
+    verify_first_page_only(key, vault_id, block_id, &first_page, total_pages).is_ok()
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Collects the `.blk` IDs of Quick-Drops addressed to `pq_kem` that are not in `live` yet: every
+/// envelope that decapsulates and authenticates, plus each `ChunkedV2` payload chunk it lists whose
+/// first page authenticates under the envelope `DEK`.
+///
+/// Phase 1 of a post-duress Decoy unlock adds these to the crash marker's keep list. A chunk is
+/// only claimed with proof of the envelope `DEK`, so a planted envelope cannot pin foreign blocks,
+/// and a malformed chunk list (wrong count or `> 2 GiB`) pins the envelope alone. Cost is one
+/// `8 KiB` probe per unindexed block plus one `4096 B` page per listed chunk.
+fn pending_quick_drop_block_ids(
+    store_dir: &Path,
+    vault_id: &[u8; 32],
+    pq_kem: &PqKemKeypair,
+    live: &BTreeSet<[u8; 16]>,
+) -> BTreeSet<[u8; 16]> {
+    let mut pending = BTreeSet::new();
+    let Ok(all_blks) = list_block_ids(store_dir) else {
+        return pending;
+    };
+    for blk_id in all_blks {
+        if live.contains(&blk_id) {
+            continue;
+        }
+        let Ok(opened) = try_open_quick_drop_block(store_dir, vault_id, &blk_id, pq_kem) else {
+            continue;
+        };
+        pending.insert(blk_id);
+        let OpenedQuickDrop::ChunkedV2(qd) = opened else {
+            continue;
+        };
+        let expected_chunks = if qd.size_bytes == 0 {
+            1
+        } else {
+            qd.size_bytes.div_ceil(STREAM_CHUNK_PLAIN_MAX as u64)
+        };
+        if qd.size_bytes > MAX_ITEM_PAYLOAD_BYTES
+            || (qd.chunk_blocks.len() as u64) != expected_chunks
+        {
+            continue;
+        }
+        let qd_dek = Key32::from_bytes(qd.raw_dek);
+        for cid in &qd.chunk_blocks {
+            if cid != &blk_id
+                && !live.contains(cid)
+                && block_first_page_authenticates(store_dir, vault_id, cid, &qd_dek)
+            {
+                pending.insert(*cid);
+            }
+        }
+    }
+    pending
+}
+
+fn sweep_quick_drops_and_reseal_marker(
+    store_dir: &Path,
+    pending: &mut PendingDuressState,
+    vmk: &Key32,
+    pq_kem: &PqKemKeypair,
+    catalog: &mut VaultCatalog,
+    rng: &mut dyn Csprng,
+) {
+    let index_block_id = pending.payload.index_block_id;
+    let vault_id = pending.vault_id;
+    let marker_block_id = pending.marker_block_id;
+    let marker_key = Key32::from_bytes(*pending.marker_key.as_bytes());
+    let mut current_blocks: BTreeSet<[u8; 16]> = pending
+        .record_for_recovery
+        .decoy_live_blocks
+        .iter()
+        .copied()
+        .collect();
+    current_blocks.insert(index_block_id);
+
+    let record_ref = &mut pending.record_for_recovery;
+    let mut keep_guard = |needed_blocks: &BTreeSet<[u8; 16]>| -> bool {
+        if needed_blocks.is_subset(&current_blocks) {
+            return true;
+        }
+        let mut merged = current_blocks.clone();
+        merged.extend(needed_blocks.iter().copied());
+        let mut updated = record_ref.clone();
+        updated.decoy_live_blocks = merged.iter().copied().collect();
+        let mut marker_rng = OsCsprng;
+        if write_duress_marker_block(
+            store_dir,
+            &vault_id,
+            &marker_block_id,
+            &marker_key,
+            &updated,
+            &mut marker_rng,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        current_blocks = merged;
+        *record_ref = updated;
+        true
+    };
+
+    sweep_quick_drops_into_catalog(
+        store_dir,
+        &vault_id,
+        &index_block_id,
+        vmk,
+        pq_kem,
+        catalog,
+        Some(marker_block_id),
+        &mut keep_guard,
+        rng,
+    );
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn sweep_quick_drops_into_catalog(
     store_dir: &Path,
     vault_id: &[u8; 32],
@@ -2156,6 +2336,7 @@ fn sweep_quick_drops_into_catalog(
     pq_kem: &PqKemKeypair,
     catalog: &mut VaultCatalog,
     excluded_blk: Option<[u8; 16]>,
+    keep_guard: &mut dyn FnMut(&BTreeSet<[u8; 16]>) -> bool,
     rng: &mut dyn Csprng,
 ) {
     let mut live = catalog.live_block_set(*index_block_id);
@@ -2176,8 +2357,56 @@ fn sweep_quick_drops_into_catalog(
                 } else {
                     qd.data.clone()
                 });
+                if (cleaned_data.len() as u64) > MAX_IN_RAM_GET_BYTES {
+                    continue;
+                }
+                let mut raw_dek = Zeroizing::new([0u8; 32]);
+                if rng.fill_bytes(&mut *raw_dek).is_err() {
+                    continue;
+                }
+                if *raw_dek == [0u8; 32] {
+                    raw_dek[0] = 0x7F;
+                }
+                let qd_dek = Key32::from_bytes(*raw_dek);
+                let slices: Vec<&[u8]> = if cleaned_data.is_empty() {
+                    vec![&[][..]]
+                } else {
+                    cleaned_data.chunks(CHUNK_PLAIN_MAX).collect()
+                };
+                let mut new_chunks = Vec::with_capacity(slices.len());
+                let mut write_ok = true;
+                for slice in slices {
+                    match VaultCatalog::write_encrypted_stream_block(
+                        store_dir, vault_id, &qd_dek, slice, rng,
+                    ) {
+                        Ok(cid) => new_chunks.push(cid),
+                        Err(_) => {
+                            write_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !write_ok {
+                    let _ = shred_block_ids(store_dir, &new_chunks, rng);
+                    continue;
+                }
+                let mut proposed_live = live.clone();
+                for cid in &new_chunks {
+                    proposed_live.insert(*cid);
+                }
+                if !keep_guard(&proposed_live) {
+                    let _ = shred_block_ids(store_dir, &new_chunks, rng);
+                    continue;
+                }
+                let search_body = match qd.kind {
+                    ItemKind::Note | ItemKind::Credential => String::from_utf8_lossy(&cleaned_data)
+                        .chars()
+                        .take(16_384)
+                        .collect(),
+                    ItemKind::Photo | ItemKind::Document => String::new(),
+                };
                 if catalog
-                    .put_item(
+                    .commit_prewritten_item(
                         store_dir,
                         vault_id,
                         index_block_id,
@@ -2188,7 +2417,10 @@ fn sweep_quick_drops_into_catalog(
                         qd.subtitle.clone(),
                         qd.tags.clone(),
                         qd.mime_type.clone(),
-                        &cleaned_data,
+                        &qd_dek,
+                        new_chunks.clone(),
+                        cleaned_data.len() as u64,
+                        search_body,
                         qd.created_at_unix,
                         rng,
                     )
@@ -2196,6 +2428,8 @@ fn sweep_quick_drops_into_catalog(
                 {
                     live = catalog.live_block_set(*index_block_id);
                     let _ = shred_and_unlink(&block_path(store_dir, &blk_id), rng);
+                } else {
+                    let _ = shred_block_ids(store_dir, &new_chunks, rng);
                 }
             }
             OpenedQuickDrop::ChunkedV2(qd) => {
@@ -2221,41 +2455,45 @@ fn sweep_quick_drops_into_catalog(
                             && excluded_blk != Some(*cid)
                             && !live.contains(cid)
                             && seen_chunks.insert(*cid)
-                            && verify_chunk_owned_by_dek(
-                                store_dir,
-                                vault_id,
-                                cid,
-                                &qd_dek,
-                                expected_plain_len,
-                            )
+                            && read_bounded_payload_block(store_dir, vault_id, cid, &qd_dek)
+                                .is_ok_and(|plain| plain.len() as u64 == expected_plain_len)
                     })
                     && remaining == 0;
 
-                if valid_chunks
-                    && catalog
-                        .commit_prewritten_item(
-                            store_dir,
-                            vault_id,
-                            index_block_id,
-                            vmk,
-                            None,
-                            qd.kind,
-                            qd.title.clone(),
-                            qd.subtitle.clone(),
-                            qd.tags.clone(),
-                            qd.mime_type.clone(),
-                            &qd_dek,
-                            qd.chunk_blocks.clone(),
-                            qd.size_bytes,
-                            qd.search_body.clone(),
-                            qd.created_at_unix,
-                            rng,
-                        )
-                        .is_ok()
+                if !valid_chunks {
+                    continue;
+                }
+
+                let mut proposed_live = live.clone();
+                for cid in &qd.chunk_blocks {
+                    proposed_live.insert(*cid);
+                }
+                if !keep_guard(&proposed_live) {
+                    continue;
+                }
+
+                if catalog
+                    .commit_prewritten_item(
+                        store_dir,
+                        vault_id,
+                        index_block_id,
+                        vmk,
+                        None,
+                        qd.kind,
+                        qd.title.clone(),
+                        qd.subtitle.clone(),
+                        qd.tags.clone(),
+                        qd.mime_type.clone(),
+                        &qd_dek,
+                        qd.chunk_blocks.clone(),
+                        qd.size_bytes,
+                        qd.search_body.clone(),
+                        qd.created_at_unix,
+                        rng,
+                    )
+                    .is_ok()
                 {
-                    for cid in &qd.chunk_blocks {
-                        live.insert(*cid);
-                    }
+                    live = proposed_live;
                     let _ = shred_and_unlink(&block_path(store_dir, &blk_id), rng);
                 }
             }
@@ -2280,10 +2518,10 @@ fn derive_test_fallback_marker_key(vault_id: &[u8; 32]) -> Result<Key32, CoreErr
     derive_duress_hw_marker_key(&TEST_FALLBACK_HW, vault_id)
 }
 
-fn resolve_duress_marker_write_key(
+pub(crate) fn resolve_duress_marker_write_key_strict(
     hw_secrets: &[Option<[u8; 32]>; 2],
     decoy_hw_alias: u8,
-    fallback_bio_hw: Option<[u8; 32]>,
+    _unused_bio_hw: Option<[u8; 32]>,
     vault_id: &[u8; 32],
 ) -> Result<Key32, CoreError> {
     let slot_hw = hw_secrets
@@ -2293,25 +2531,28 @@ fn resolve_duress_marker_write_key(
     if let Some(hw) = slot_hw {
         return derive_duress_hw_marker_key(&hw, vault_id);
     }
-    if let Some(bio) = fallback_bio_hw {
-        #[cfg(not(test))]
-        {
-            return derive_duress_hw_marker_key(&bio, vault_id);
-        }
-        #[cfg(test)]
-        {
-            let _ = bio;
-            return derive_test_fallback_marker_key(vault_id);
-        }
+    Err(CoreError::Unauthorized)
+}
+
+fn resolve_duress_marker_write_key(
+    hw_secrets: &[Option<[u8; 32]>; 2],
+    decoy_hw_alias: u8,
+    fallback_bio_hw: Option<[u8; 32]>,
+    vault_id: &[u8; 32],
+) -> Result<Key32, CoreError> {
+    if let Ok(key) = resolve_duress_marker_write_key_strict(
+        hw_secrets,
+        decoy_hw_alias,
+        fallback_bio_hw,
+        vault_id,
+    ) {
+        return Ok(key);
     }
     #[cfg(test)]
-    {
-        derive_test_fallback_marker_key(vault_id)
+    if hw_secrets == &[None, None] {
+        return derive_test_fallback_marker_key(vault_id);
     }
-    #[cfg(not(test))]
-    {
-        Err(CoreError::Unauthorized)
-    }
+    Err(CoreError::Unauthorized)
 }
 
 fn write_duress_marker_block(
@@ -2326,7 +2567,17 @@ fn write_duress_marker_block(
         serde_json::to_vec(record)
             .map_err(|_| StoreError::CorruptFormat("duress_marker_encode"))?,
     );
+    if json.len() > MAX_DURESS_MARKER_BYTES {
+        return Err(CoreError::Store(StoreError::CorruptFormat(
+            "duress_marker_too_large",
+        )));
+    }
     let paged = encode_pages(marker_key, vault_id, marker_block_id, &json, rng)?;
+    if paged.len() > MAX_DURESS_MARKER_BYTES {
+        return Err(CoreError::Store(StoreError::CorruptFormat(
+            "duress_marker_too_large",
+        )));
+    }
     write_synced(&block_path(store_dir, marker_block_id), &paged)?;
     Ok(())
 }
@@ -2339,7 +2590,7 @@ fn try_read_duress_marker_block(
 ) -> Option<DuressPendingRecord> {
     let mut f = File::open(block_path(store_dir, block_id)).ok()?;
     let file_len = f.metadata().ok()?.len();
-    let max_marker_bytes = (PAGE_BYTES * 16) as u64;
+    let max_marker_bytes = MAX_DURESS_MARKER_BYTES as u64;
     if file_len < (PAGE_BYTES as u64)
         || file_len > max_marker_bytes
         || !file_len.is_multiple_of(PAGE_BYTES as u64)
@@ -2553,8 +2804,16 @@ mod tests {
         assert!(!st_phase1.unlocked);
         assert!(st_phase1.duress_pending);
 
+        assert!(matches!(
+            engine.confirm_duress_shred_with_rng(None, &mut rng),
+            Err(CoreError::InvalidInput("duress_op_id_required"))
+        ));
+        let bio_op_id = match &duress_dir {
+            HardwareDirective::RotateAliasToChaff { op_id, .. } => op_id.as_deref(),
+            HardwareDirective::None => unreachable!("expected RotateAliasToChaff"),
+        };
         let st_decoy = engine
-            .confirm_duress_shred_with_rng(None, &mut rng)
+            .confirm_duress_shred_with_rng(bio_op_id, &mut rng)
             .unwrap();
         assert!(st_decoy.unlocked);
         assert!(!st_decoy.duress_pending);
