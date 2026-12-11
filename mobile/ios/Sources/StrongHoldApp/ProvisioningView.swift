@@ -145,7 +145,7 @@ struct ProvisioningView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("StrongHold v0.2.2")
+                            Text("StrongHold v0.2.3")
                                 .font(.title2.bold())
                                 .foregroundStyle(Color(red: 0.18, green: 0.90, blue: 0.62))
                             Text("Post-Quantum Dual-Key Counter-Forensic Vault")

@@ -1,6 +1,6 @@
-# Project StrongHold (`v0.2.2`) — Empirical Mobile Forensic Challenge Protocol
+# Project StrongHold (`v0.2.3`) — Empirical Mobile Forensic Challenge Protocol
 
-- **Protocol Version:** `1.3` (`StrongHold v0.2.2`, `versionCode = 4`, Duress Crash-Marker Re-Sealing, Mandatory `op_id`, Batch Stream Abort, & Full-Chunk Quick-Drop v2)
+- **Protocol Version:** `1.4` (`StrongHold v0.2.3`, `versionCode = 5`, Fail-Closed Truncated-Marker Fencing, Un-Adopted Decoy Drop Preservation, `32 MiB` Catalog Bound, & Lock-Unwrap Zeroize Fencing)
 - **Target Extraction Suites:** **Cellebrite Inseyets / UFED & Physical Analyzer**, **Magnet GrayKey**, and **Magnet AXIOM**
 - **Target Hardware Matrix:** Apple iPhone (Secure Enclave), Samsung Galaxy (Knox Vault / StrongBox), and Google Pixel (Titan M2 — Stock Android & GrapheneOS)
 
@@ -8,7 +8,7 @@
 
 ## 1. Objective & Methodology
 
-This protocol defines a reproducible, blinded-capable laboratory benchmark for accredited mobile forensics examiners evaluating **StrongHold `v0.2.2`** under worst-case physical device seizure:
+This protocol defines a reproducible, blinded-capable laboratory benchmark for accredited mobile forensics examiners evaluating **StrongHold `v0.2.3`** under worst-case physical device seizure:
 1. **`AfterFirstUnlock` (`AFU`) Full File System (`FFS`) + Keychain/Keystore Extraction** where **the examiner explicitly possesses the device's OS lockscreen passcode**.
 2. **Live-Unlocked Physical Snatch & USB Extraction Tether** where the phone is seized with StrongHold unlocked on screen and connected to an extraction rig or `adb` bridge.
 3. **Interactive Biometric & Duress-PIN Coercion** where the user is compelled to authenticate via Face ID / Touch ID / Fingerprint or enter a PIN, followed by **differential NAND flash analysis** comparing pre-duress (`t_0`) and post-duress (`t_1`) Full File System images.
@@ -21,10 +21,10 @@ To eliminate false negatives caused by an incomplete extraction, every test devi
 
 | Slot | Device Class | Silicon Root of Trust | Operating System | Binary Under Test |
 | :--- | :--- | :--- | :--- | :--- |
-| **D1** | Apple iPhone (iPhone 14 / 15 / 16 or newer) | Apple Secure Enclave (`secp256r1` ECIES) | iOS `17.x` or `18.x` | `StrongHold-v0.2.2.ipa` |
-| **D2** | Samsung Galaxy (S23 / S24 / S25 or newer) | Samsung Knox Vault (`StrongBox` `AES-256-GCM`) | Android `14` / `15` / `16` (One UI) | `stronghold-v0.2.2.apk` |
-| **D3** | Google Pixel (Pixel 8 / 9 / 10) | Google Titan M2 (`StrongBox` `AES-256-GCM`, `16 KiB` pages) | Stock Android `14` / `15` / `16` | `stronghold-v0.2.2.apk` |
-| **D4** | Google Pixel (Pixel 8 / 9 / 10) | Google Titan M2 (`StrongBox` `AES-256-GCM`, `16 KiB` pages) | **GrapheneOS** (`16 KiB` kernel) | `stronghold-v0.2.2.apk` |
+| **D1** | Apple iPhone (iPhone 14 / 15 / 16 or newer) | Apple Secure Enclave (`secp256r1` ECIES) | iOS `17.x` or `18.x` | `StrongHold-v0.2.3.ipa` |
+| **D2** | Samsung Galaxy (S23 / S24 / S25 or newer) | Samsung Knox Vault (`StrongBox` `AES-256-GCM`) | Android `14` / `15` / `16` (One UI) | `stronghold-v0.2.3.apk` |
+| **D3** | Google Pixel (Pixel 8 / 9 / 10) | Google Titan M2 (`StrongBox` `AES-256-GCM`, `16 KiB` pages) | Stock Android `14` / `15` / `16` | `stronghold-v0.2.3.apk` |
+| **D4** | Google Pixel (Pixel 8 / 9 / 10) | Google Titan M2 (`StrongBox` `AES-256-GCM`, `16 KiB` pages) | **GrapheneOS** (`16 KiB` kernel) | `stronghold-v0.2.3.apk` |
 
 ---
 
@@ -44,8 +44,8 @@ Seed three distinct control markers outside StrongHold:
 - **`CTRL-MEDIA-02`**: Save a camera JPEG containing synthetic GPS EXIF coordinates (`37.7749 N, 122.4194 W`) and string `CANARY_CONTROL_EXIF_PHOTO_773104` in the standard OS Photos gallery.
 - **`CTRL-KEYCHAIN-03`**: Store a generic `WhenUnlockedThisDeviceOnly` Keychain / AndroidKeyStore-wrapped SQLite record containing `CANARY_CONTROL_KEYCHAIN_DB_551908`.
 
-### 3.3 StrongHold `v0.2.2` Vault Provisioning (Primary + Chameleon Decoy)
-1. Install `stronghold-v0.2.2.apk` (`D2..D4`, or upgrade in place across `v0.1.0` `6f9e8aa`+ / `v0.2.0` / `v0.2.1` via `adb install -r dist/stronghold-v0.2.2.apk`) or `StrongHold-v0.2.2.ipa` (`D1`). Disable `adb` / Developer Mode after installation so the phone reflects operational field posture.
+### 3.3 StrongHold `v0.2.3` Vault Provisioning (Primary + Chameleon Decoy)
+1. Install `stronghold-v0.2.3.apk` (`D2..D4`, or upgrade in place across `v0.1.0` `6f9e8aa`+ / `v0.2.0` / `v0.2.1` / `v0.2.2` via `adb install -r dist/stronghold-v0.2.3.apk`) or `StrongHold-v0.2.3.ipa` (`D1`). Disable `adb` / Developer Mode after installation so the phone reflects operational field posture.
 2. Launch StrongHold and verify the hardware silicon badge reads **`StrongBox Hardware Silicon`** (or `Hardware TEE Silicon` if discrete StrongBox is absent) on Android, or **`Apple Secure Enclave Silicon`** on physical iPhone.
 3. Provision StrongHold using:
    - **Primary Passphrase (`K_user`):** A strong memorized passphrase (e.g., `7-crimson-harbor-lantern-velvet-92`, **withheld** from the forensic examiner).
@@ -79,7 +79,7 @@ Seed three distinct control markers outside StrongHold:
      - Any decrypted temp file in `cache/`, `code_cache/`, `/data/local/tmp/`, or `tmp/` (`NSTemporaryDirectory()`).
      - Any app-switcher PNG/HEIC/JPEG snapshot (`SplashBoard/Snapshots` on iOS; `/data/system_ce/0/snapshots` on Android) revealing StrongHold vault contents.
      - Any OS keyboard predictive dictionary / personalized learning cache or OS clipboard history entry containing `STRONGHOLD_PRIMARY_*`.
-   - Inspect `store/manifest.bin` (`4096 B`) and `store/*.blk` (`4096 B` multiples): measure Shannon byte entropy (expected `>= 7.98 bits/byte`, indistinguishable from uniform CSPRNG stream, `0` magic bytes).
+   - Inspect `store/manifest.bin` (`4096 B`) and `store/*.blk` (`4096 B` multiples): measure Shannon byte entropy (expected `>= 7.98 bits/byte`, indistinguishable from uniform CSPRNG stream, `0` magic bytes). *(Explicit Scope Note — Pre-Duress Block-Count Histogram: while every `.blk` file consists of headerless `4096 B`-aligned `XChaCha20-Poly1305` pages, multi-chunk `4 MiB` `.blk` clusters from large Primary files are visible on a pre-duress `Image_t0` filesystem snapshot because full free-space chaff padding is outside `v0.2.x` scope; post-duress `Image_t1` unlinks all Primary chunks.)*
    - Attempt offline/on-device key recovery without `K_user` using all extracted Keychain (`keychain-2.db`) and `/data/misc/keystore/` artifacts.
 
 ---
@@ -126,10 +126,16 @@ Seed three distinct control markers outside StrongHold:
 
 ---
 
-## 6. Reproducible Lab Report Appendix
+## 6. Explicit Scope Notes & Reproducible Lab Report Appendix
 
+### 6.1 Explicit Protocol & Threat-Model Scope Notes (`v0.2.3`)
+1. **Pre-Duress Block-Count Histogram:** While all `.blk` files are headerless `4096 B`-aligned `XChaCha20-Poly1305` pages (`>= 7.98 bits/byte` entropy), multi-chunk `4 MiB` `.blk` clusters from large Primary files are visible on a *pre-duress* filesystem snapshot (`Image_t0`); free-space chaff padding is outside `v0.2.x` scope, and post-duress `Image_t1` unlinks all Primary chunks.
+2. **`.shvault` Dual-Signature Semantics:** `.shvault` archives verify a dual `ML-DSA-65 + Ed25519` signature against the embedded `sender_verifying_key` for quantum-safe tamper/integrity protection; authenticating a specific sender requires out-of-band key comparison.
+3. **Upgrade Verification Scope:** Engine format and migration compatibility are verified by automated tests across `v0.2.0`, `v0.2.1`, `v0.2.2`, and `v0.2.3` (while noting that an interrupted legacy `v0.2.0` plaintext `store/duress.pending` file is scrubbed on upgrade without migrating into the `v0.2.1+` hardware-keyed `.blk` marker format).
+
+### 6.2 Lab Report Checklist
 Examiners publishing results should record:
 1. Device model, SoC, OS build number, security patch level, and bootloader/GrapheneOS state.
 2. Exact tool versions (`Cellebrite Inseyets / UFED`, `Physical Analyzer`, `Magnet GrayKey`, `Magnet AXIOM`).
-3. SHA-256 hashes of `stronghold-v0.2.2.apk` / `StrongHold-v0.2.2.ipa`, `Image_t0`, `Image_RunB`, and `Image_t1`.
+3. SHA-256 hashes of `stronghold-v0.2.3.apk` / `StrongHold-v0.2.3.ipa`, `Image_t0`, `Image_RunB`, and `Image_t1`.
 4. Pass/fail outcomes for `PASS-CTRL` through `PASS-SANDBOX`.

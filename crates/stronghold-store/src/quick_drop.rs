@@ -17,9 +17,28 @@ use stronghold_crypto::{
 };
 
 use crate::{
-    ItemKind, MAX_IN_RAM_GET_BYTES, MAX_ITEM_PAYLOAD_BYTES, PAGE_BYTES, StoreError, block_path,
-    decode_pages, encode_pages, verify_first_page_only, write_synced,
+    ItemKind, MAX_IN_RAM_GET_BYTES, MAX_ITEM_PAYLOAD_BYTES, PAGE_BYTES, PAGE_DATA_CAP, StoreError,
+    block_path, decode_pages, encode_pages, verify_first_page_only, write_synced,
 };
+
+/// Exact on-disk byte ceiling enforced symmetrically by [`seal_quick_drop_block`],
+/// [`seal_quick_drop_chunked_v2`], and [`try_open_quick_drop_block`] (`64 MiB + 4 MiB = 68 MiB`).
+pub const MAX_QUICK_DROP_BLOCK_BYTES: u64 = MAX_IN_RAM_GET_BYTES + (4 * 1024 * 1024);
+
+/// Computes the exact on-disk `.blk` byte size (`4096 B` masked KEM preamble + `N * 4096 B` AEAD pages)
+/// for a serialized Quick-Drop JSON payload of `serialized_len` bytes.
+#[must_use]
+pub const fn encoded_quick_drop_block_bytes(serialized_len: usize) -> Option<u64> {
+    let payload_pages = if serialized_len == 0 {
+        1usize
+    } else {
+        serialized_len.div_ceil(PAGE_DATA_CAP)
+    };
+    let Some(total_pages) = payload_pages.checked_add(1) else {
+        return None;
+    };
+    (total_pages as u64).checked_mul(PAGE_BYTES as u64)
+}
 
 /// Decrypted contents of a legacy/inline pending Quick-Drop item (`v1`, `<= 64 MiB`) swept during Primary Vault unlock.
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -97,6 +116,16 @@ pub fn seal_quick_drop_block(
         return Err(StoreError::RequiresStreamingAccess);
     }
 
+    let serialized = Zeroizing::new(
+        serde_json::to_vec(payload).map_err(|_| StoreError::CorruptFormat("qdrop_json_encode"))?,
+    );
+    let Some(expected_disk_bytes) = encoded_quick_drop_block_bytes(serialized.len()) else {
+        return Err(StoreError::PayloadTooLarge);
+    };
+    if expected_disk_bytes > MAX_QUICK_DROP_BLOCK_BYTES {
+        return Err(StoreError::PayloadTooLarge);
+    }
+
     let mut block_id = [0u8; 16];
     rng.fill_bytes(&mut block_id)?;
     while block_path(store_dir, &block_id).exists() {
@@ -111,14 +140,14 @@ pub fn seal_quick_drop_block(
     rng.fill_bytes(&mut preamble)?;
     preamble[..PQ_KEM_CT_LEN].copy_from_slice(&masked_ct);
 
-    let serialized = Zeroizing::new(
-        serde_json::to_vec(payload).map_err(|_| StoreError::CorruptFormat("qdrop_json_encode"))?,
-    );
     let encrypted_pages = encode_pages(&pq_shared_key, vault_id, &block_id, &serialized, rng)?;
 
     let mut full_file = Vec::with_capacity(PAGE_BYTES + encrypted_pages.len());
     full_file.extend_from_slice(&preamble);
     full_file.extend_from_slice(&encrypted_pages);
+    if (full_file.len() as u64) > MAX_QUICK_DROP_BLOCK_BYTES {
+        return Err(StoreError::PayloadTooLarge);
+    }
 
     write_synced(&block_path(store_dir, &block_id), &full_file)?;
     Ok(block_id)
@@ -147,6 +176,17 @@ pub fn seal_quick_drop_chunked_v2(
         return Err(StoreError::CorruptFormat("qdrop_v2_empty_chunks"));
     }
 
+    let serialized = Zeroizing::new(
+        serde_json::to_vec(header)
+            .map_err(|_| StoreError::CorruptFormat("qdrop_v2_json_encode"))?,
+    );
+    let Some(expected_disk_bytes) = encoded_quick_drop_block_bytes(serialized.len()) else {
+        return Err(StoreError::PayloadTooLarge);
+    };
+    if expected_disk_bytes > MAX_QUICK_DROP_BLOCK_BYTES {
+        return Err(StoreError::PayloadTooLarge);
+    }
+
     let mut block_id = [0u8; 16];
     rng.fill_bytes(&mut block_id)?;
     while block_path(store_dir, &block_id).exists() {
@@ -161,15 +201,14 @@ pub fn seal_quick_drop_chunked_v2(
     rng.fill_bytes(&mut preamble)?;
     preamble[..PQ_KEM_CT_LEN].copy_from_slice(&masked_ct);
 
-    let serialized = Zeroizing::new(
-        serde_json::to_vec(header)
-            .map_err(|_| StoreError::CorruptFormat("qdrop_v2_json_encode"))?,
-    );
     let encrypted_pages = encode_pages(&pq_shared_key, vault_id, &block_id, &serialized, rng)?;
 
     let mut full_file = Vec::with_capacity(PAGE_BYTES + encrypted_pages.len());
     full_file.extend_from_slice(&preamble);
     full_file.extend_from_slice(&encrypted_pages);
+    if (full_file.len() as u64) > MAX_QUICK_DROP_BLOCK_BYTES {
+        return Err(StoreError::PayloadTooLarge);
+    }
 
     write_synced(&block_path(store_dir, &block_id), &full_file)?;
     Ok(block_id)
@@ -192,10 +231,9 @@ pub fn try_open_quick_drop_block(
     let mut f = File::open(block_path(store_dir, block_id)).map_err(|_| StoreError::Io)?;
     let file_len = f.metadata().map_err(|_| StoreError::Io)?.len();
     let min_bytes = (PAGE_BYTES * 2) as u64;
-    let max_header_or_v1_bytes = MAX_IN_RAM_GET_BYTES + (4 * 1024 * 1024);
     if file_len < min_bytes
         || !file_len.is_multiple_of(PAGE_BYTES as u64)
-        || file_len > max_header_or_v1_bytes
+        || file_len > MAX_QUICK_DROP_BLOCK_BYTES
     {
         return Err(StoreError::CorruptFormat("qdrop_size_bounds"));
     }
@@ -489,6 +527,115 @@ mod tests {
         shred_and_unlink(&single_path, &mut os_rng).unwrap();
         assert!(t1.elapsed().as_millis() < 50);
         assert!(!single_path.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn quick_drop_inline_v1_writer_enforces_exact_on_disk_reader_bound() {
+        let tmp = std::env::temp_dir().join(format!(
+            "stronghold_qdrop_v1_writer_bound_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mut rng = DeterministicCsprng::from_seed([0x7A; 32]);
+        let mut kem_seed = [0u8; 64];
+        rng.fill_bytes(&mut kem_seed).unwrap();
+        let pq_kp = PqKemKeypair::from_seed(&kem_seed);
+        let vid = [0x3C; 32];
+
+        // Exact payload-page capacity under `MAX_QUICK_DROP_BLOCK_BYTES` (1 preamble page + 17,407 AEAD pages).
+        let max_payload_pages = usize::try_from(MAX_QUICK_DROP_BLOCK_BYTES / (PAGE_BYTES as u64))
+            .unwrap()
+            .checked_sub(1)
+            .unwrap();
+        let max_serialized_len = max_payload_pages * PAGE_DATA_CAP;
+        assert_eq!(
+            encoded_quick_drop_block_bytes(0),
+            Some((2 * PAGE_BYTES) as u64)
+        );
+        assert_eq!(
+            encoded_quick_drop_block_bytes(PAGE_DATA_CAP),
+            Some((2 * PAGE_BYTES) as u64)
+        );
+        assert_eq!(
+            encoded_quick_drop_block_bytes(PAGE_DATA_CAP + 1),
+            Some((3 * PAGE_BYTES) as u64)
+        );
+        assert_eq!(
+            encoded_quick_drop_block_bytes(max_serialized_len),
+            Some(MAX_QUICK_DROP_BLOCK_BYTES)
+        );
+        assert_eq!(
+            encoded_quick_drop_block_bytes(max_serialized_len + 1),
+            Some(MAX_QUICK_DROP_BLOCK_BYTES + (PAGE_BYTES as u64))
+        );
+
+        // 1. A 20 MiB binary `data` buffer (`<= 64 MiB` single-buffer cap) whose decimal JSON array
+        //    expands past `MAX_QUICK_DROP_BLOCK_BYTES` must fail closed before writing to disk.
+        let expanded_binary = QuickDropPayload {
+            kind: ItemKind::Document,
+            title: "ExpandedJsonBinary.bin".to_owned(),
+            subtitle: String::new(),
+            tags: Vec::new(),
+            mime_type: "application/octet-stream".to_owned(),
+            created_at_unix: 1_700_300_000,
+            data: vec![0xFF; 20 * 1024 * 1024],
+        };
+        assert!(matches!(
+            seal_quick_drop_block(&tmp, &vid, pq_kp.public_key(), &expanded_binary, &mut rng),
+            Err(StoreError::PayloadTooLarge)
+        ));
+        assert!(list_block_ids(&tmp).unwrap().is_empty());
+
+        // 2. Construct an InlineV1 payload whose serialized JSON hits `max_serialized_len` to the byte:
+        //    writer accepts it (`== MAX_QUICK_DROP_BLOCK_BYTES` on disk) and reader reopens it cleanly.
+        let mut exact_payload = QuickDropPayload {
+            kind: ItemKind::Note,
+            title: "ExactCeiling".to_owned(),
+            subtitle: String::new(),
+            tags: Vec::new(),
+            mime_type: "text/plain".to_owned(),
+            created_at_unix: 1_700_300_001,
+            data: Vec::new(),
+        };
+        let base_json_len = serde_json::to_vec(&exact_payload).unwrap().len();
+        let pad_len = max_serialized_len - base_json_len;
+        exact_payload.subtitle = "a".repeat(pad_len);
+        assert_eq!(
+            serde_json::to_vec(&exact_payload).unwrap().len(),
+            max_serialized_len
+        );
+
+        let exact_blk =
+            seal_quick_drop_block(&tmp, &vid, pq_kp.public_key(), &exact_payload, &mut rng)
+                .unwrap();
+        let disk_len = fs::metadata(block_path(&tmp, &exact_blk)).unwrap().len();
+        assert_eq!(disk_len, MAX_QUICK_DROP_BLOCK_BYTES);
+
+        match try_open_quick_drop_block(&tmp, &vid, &exact_blk, &pq_kp).unwrap() {
+            OpenedQuickDrop::InlineV1(opened) => {
+                assert_eq!(opened.title, "ExactCeiling");
+                assert_eq!(opened.subtitle.len(), pad_len);
+            }
+            OpenedQuickDrop::ChunkedV2(_) => unreachable!("expected InlineV1"),
+        }
+        shred_and_unlink(&block_path(&tmp, &exact_blk), &mut rng).unwrap();
+
+        // 3. One byte beyond `max_serialized_len` (`+1` page past reader's cap) is rejected with
+        //    `StoreError::PayloadTooLarge` before touching disk.
+        exact_payload.subtitle.push('z');
+        assert_eq!(
+            serde_json::to_vec(&exact_payload).unwrap().len(),
+            max_serialized_len + 1
+        );
+        assert!(matches!(
+            seal_quick_drop_block(&tmp, &vid, pq_kp.public_key(), &exact_payload, &mut rng),
+            Err(StoreError::PayloadTooLarge)
+        ));
+        assert!(list_block_ids(&tmp).unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
     }

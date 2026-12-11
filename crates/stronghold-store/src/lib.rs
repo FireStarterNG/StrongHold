@@ -28,8 +28,9 @@ pub use pages::{
     verify_first_page_only, verify_page_at_index,
 };
 pub use quick_drop::{
-    OpenedQuickDrop, QuickDropChunkedV2, QuickDropPayload, seal_quick_drop_block,
-    seal_quick_drop_chunked_v2, try_open_quick_drop_block,
+    MAX_QUICK_DROP_BLOCK_BYTES, OpenedQuickDrop, QuickDropChunkedV2, QuickDropPayload,
+    encoded_quick_drop_block_bytes, seal_quick_drop_block, seal_quick_drop_chunked_v2,
+    try_open_quick_drop_block,
 };
 
 /// Fixed `64 KiB` CSPRNG chaff threshold for metadata/small-block in-place overwrite before unlink.
@@ -246,21 +247,39 @@ pub fn sweep_stale_temp_files(store_dir: &Path, rng: &mut dyn Csprng) -> Result<
     let entries = fs::read_dir(store_dir).map_err(|_| StoreError::Io)?;
     let mut chaff: Option<Zeroizing<Vec<u8>>> = None;
     let mut swept = 0usize;
+    let mut first_err: Option<StoreError> = None;
     for entry in entries {
-        let entry = entry.map_err(|_| StoreError::Io)?;
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => {
+                if first_err.is_none() {
+                    first_err = Some(StoreError::Io);
+                }
+                continue;
+            }
+        };
         let path = entry.path();
         if let Some(name) = path.file_name().and_then(|n| n.to_str())
             && is_stale_temp_filename(name)
             && path.is_file()
         {
             let buf = chaff.get_or_insert_with(|| Zeroizing::new(vec![0u8; SHRED_WINDOW_BYTES]));
-            if shred_file_contents_and_unlink(&path, buf, rng, false)? {
-                swept += 1;
+            match shred_file_contents_and_unlink(&path, buf, rng, false) {
+                Ok(true) => swept += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
             }
         }
     }
     if swept > 0 {
         let _ = sync_parent_dir(store_dir);
+    }
+    if let Some(err) = first_err {
+        return Err(err);
     }
     Ok(swept)
 }
@@ -303,15 +322,33 @@ pub fn shred_block_ids(
     }
     let mut chaff = Zeroizing::new(vec![0u8; SHRED_WINDOW_BYTES]);
     let mut shredded = 0usize;
+    let mut first_err: Option<StoreError> = None;
     for id in ids {
         let p = block_path(store_dir, id);
-        if shred_file_contents_and_unlink(&p, &mut chaff, rng, false)? {
-            shredded += 1;
+        match shred_file_contents_and_unlink(&p, &mut chaff, rng, false) {
+            Ok(true) => shredded += 1,
+            Ok(false) => {}
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
         }
     }
-    let swept = sweep_stale_temp_files(store_dir, rng)?;
-    if shredded > 0 || swept > 0 {
+    let swept = match sweep_stale_temp_files(store_dir, rng) {
+        Ok(n) => n,
+        Err(e) => {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+            0
+        }
+    };
+    if shredded > 0 || swept > 0 || first_err.is_some() {
         let _ = sync_parent_dir(store_dir);
+    }
+    if let Some(err) = first_err {
+        return Err(err);
     }
     Ok(shredded)
 }
@@ -320,6 +357,10 @@ pub fn shred_block_ids(
 /// whose ID is NOT in `keep_set` (preserving `100%` of Decoy blocks while wiping `100%`
 /// of Primary index, Primary attachment, and pending Quick-Drop blocks without needing `K_user`!),
 /// sweeps any leftover `<name>.tmp.<16hex>` files, and syncs `store_dir` once at the end.
+///
+/// Iterates best-effort across all target `.blk` entries so a single unremovable entry never leaves
+/// subsequent Primary `.blk` files untouched, returning the first error (if any) after sweeping
+/// stale temp files and syncing `store_dir`.
 ///
 /// # Errors
 /// Returns [`StoreError`] if directory enumeration or file shredding fails.
@@ -331,17 +372,92 @@ pub fn shred_complement_blocks(
     let all = list_block_ids(store_dir)?;
     let mut chaff = Zeroizing::new(vec![0u8; SHRED_WINDOW_BYTES]);
     let mut shredded = 0usize;
+    let mut first_err: Option<StoreError> = None;
     for id in all {
         if !keep_set.contains(&id) {
             let p = block_path(store_dir, &id);
-            if shred_file_contents_and_unlink(&p, &mut chaff, rng, false)? {
-                shredded += 1;
+            match shred_file_contents_and_unlink(&p, &mut chaff, rng, false) {
+                Ok(true) => shredded += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
             }
         }
     }
-    let swept = sweep_stale_temp_files(store_dir, rng)?;
-    if shredded > 0 || swept > 0 {
+    let swept = match sweep_stale_temp_files(store_dir, rng) {
+        Ok(n) => n,
+        Err(e) => {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+            0
+        }
+    };
+    if shredded > 0 || swept > 0 || first_err.is_some() {
         let _ = sync_parent_dir(store_dir);
     }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
     Ok(shredded)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use stronghold_crypto::DeterministicCsprng;
+
+    #[test]
+    fn shred_block_ids_and_complement_blocks_continue_past_per_file_error() {
+        let tmp = std::env::temp_dir().join(format!(
+            "stronghold_shred_best_effort_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let mut rng = DeterministicCsprng::from_seed([0x51; 32]);
+
+        let bad_dir_id = [0x01; 16];
+        let target_a = [0x10; 16];
+        let target_b = [0xFF; 16];
+        let keep_id = [0x80; 16];
+
+        // A directory named `<32hex>.blk` causes `fs::remove_file` to fail with `StoreError::Io`
+        // (even under privileged UIDs), verifying that subsequent blocks and stale temp files
+        // are still shredded before the error is returned.
+        fs::create_dir_all(block_path(&tmp, &bad_dir_id)).unwrap();
+        write_synced(&block_path(&tmp, &target_a), &[0xAA; PAGE_BYTES]).unwrap();
+        write_synced(&block_path(&tmp, &target_b), &[0xBB; PAGE_BYTES]).unwrap();
+        write_synced(&block_path(&tmp, &keep_id), &[0xCC; PAGE_BYTES]).unwrap();
+        let stale_tmp1 = tmp.join("orphan.blk.tmp.0123456789abcdef");
+        fs::write(&stale_tmp1, [0xDD; 512]).unwrap();
+
+        let err1 = shred_block_ids(&tmp, &[bad_dir_id, target_a, target_b], &mut rng);
+        assert!(matches!(err1, Err(StoreError::Io)));
+        assert!(!block_path(&tmp, &target_a).exists());
+        assert!(!block_path(&tmp, &target_b).exists());
+        assert!(!stale_tmp1.exists());
+        assert!(block_path(&tmp, &keep_id).is_file());
+
+        // Re-populate target `.blk` files + stale temp file and verify `shred_complement_blocks`.
+        write_synced(&block_path(&tmp, &target_a), &[0xAA; PAGE_BYTES]).unwrap();
+        write_synced(&block_path(&tmp, &target_b), &[0xBB; PAGE_BYTES]).unwrap();
+        let stale_tmp2 = tmp.join("manifest.bin.tmp.fedcba9876543210");
+        fs::write(&stale_tmp2, [0xEE; 512]).unwrap();
+
+        let mut keep = BTreeSet::new();
+        keep.insert(keep_id);
+        let err2 = shred_complement_blocks(&tmp, &keep, &mut rng);
+        assert!(matches!(err2, Err(StoreError::Io)));
+        assert!(!block_path(&tmp, &target_a).exists());
+        assert!(!block_path(&tmp, &target_b).exists());
+        assert!(!stale_tmp2.exists());
+        assert!(block_path(&tmp, &keep_id).is_file());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

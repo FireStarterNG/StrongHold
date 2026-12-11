@@ -465,13 +465,14 @@ pub fn dispatch_global_json(mut raw_json: String) -> String {
                     zeroize_opt_keys(&mut hw_secrets);
                     return serialize_response(&CommandResponse::err("zeroized_during_unlock"));
                 }
-                let complete_res = guard.complete_passphrase_unlock(
+                let complete_res = guard.complete_passphrase_unlock_cancellable(
                     &expected_root,
                     &expected_vid,
                     had_interrupted_duress,
                     expected_ticket,
                     &hw_secrets,
                     unwrapped,
+                    &|| current_wipe_epoch() != epoch_before,
                 );
                 zeroize_opt_keys(&mut hw_secrets);
                 match complete_res {
@@ -823,7 +824,10 @@ fn execute_command(
                     return Err(e);
                 }
             };
-            let res = engine.unlock_with_passphrase(passphrase.as_bytes(), hw_pair);
+            let res =
+                engine.unlock_with_passphrase_cancellable(passphrase.as_bytes(), hw_pair, &|| {
+                    !epoch_matches(expected_epoch)
+                });
             passphrase.zeroize();
             zeroize_opt_keys(&mut hw_pair);
             let (st, dir) = res?;
@@ -887,7 +891,9 @@ fn execute_command(
                 }
                 return Ok(CommandResponse::err("zeroized_during_unlock"));
             }
-            let res = engine.confirm_duress_shred(op_id.as_deref());
+            let res = engine.confirm_duress_shred_cancellable(op_id.as_deref(), &|| {
+                !epoch_matches(expected_epoch)
+            });
             if let Some(mut s) = op_id.take() {
                 s.zeroize();
             }

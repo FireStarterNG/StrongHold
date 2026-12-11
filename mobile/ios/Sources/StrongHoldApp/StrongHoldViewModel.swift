@@ -295,6 +295,8 @@ public final class StrongHoldViewModel: ObservableObject {
     private var uiEpoch: UInt64 = 0
     private var clipboardTask: Task<Void, Never>? = nil
     private var streamExportTask: Task<Void, Never>? = nil
+    private var activeStreamExportOpId: UUID? = nil
+    private var pendingStreamExportOpDir: URL? = nil
     private var pendingStreamExportSummary: (String, UInt64)? = nil
     private var hasActiveCopiedSecret: Bool = false
 
@@ -349,7 +351,10 @@ public final class StrongHoldViewModel: ObservableObject {
             self.siliconTier = tier
             self.biometricTrapArmed = bioArmed
             self.ready = true
-            guard self.uiEpoch == startEpoch else { return }
+            guard self.uiEpoch == startEpoch else {
+                stronghold_zeroize_now()
+                return
+            }
             self.status = res.status ?? .empty
             if !res.ok {
                 self.errorMessage = res.error
@@ -368,6 +373,8 @@ public final class StrongHoldViewModel: ObservableObject {
         stronghold_zeroize_now()
         streamExportTask?.cancel()
         streamExportTask = nil
+        activeStreamExportOpId = nil
+        pendingStreamExportOpDir = nil
         cleanupStreamExportStaging()
         scrubClipboardImmediate()
         activeDetail = nil
@@ -415,6 +422,7 @@ public final class StrongHoldViewModel: ObservableObject {
             return
         }
 
+        let startEpoch = self.uiEpoch
         busy = true
         errorMessage = nil
         let enclaveRef = self.enclave
@@ -450,6 +458,10 @@ public final class StrongHoldViewModel: ObservableObject {
                 return (res, secrets.tier, listed)
             }.value
 
+            guard self.uiEpoch == startEpoch else {
+                stronghold_zeroize_now()
+                return
+            }
             self.busy = false
             if outcome.0.ok, let st = outcome.0.status {
                 if let t = outcome.1 {
@@ -515,7 +527,10 @@ public final class StrongHoldViewModel: ObservableObject {
                 return (unlockRes, [FfiItemSummary]())
             }.value
 
-            guard self.uiEpoch == startEpoch else { return }
+            guard self.uiEpoch == startEpoch else {
+                stronghold_zeroize_now()
+                return
+            }
             self.busy = false
             if res.ok, let st = res.status {
                 self.status = st
@@ -532,7 +547,6 @@ public final class StrongHoldViewModel: ObservableObject {
     /// Evaluates `LAContext(.deviceOwnerAuthenticationWithBiometrics)`, rotates the Primary Secure Enclave
     /// key to chaff, executes cryptographic erasure of Primary blocks, and opens the Decoy Vault with zero panic UI.
     public func triggerBiometricHoneyTrap() {
-        let startEpoch = self.uiEpoch
         errorMessage = nil
         transientMessage = nil
         let enclaveRef = self.enclave
@@ -544,7 +558,7 @@ public final class StrongHoldViewModel: ObservableObject {
                 break
             case .success(let bioB64):
                 Task { @MainActor in
-                    guard self.uiEpoch == startEpoch else { return }
+                    let startEpoch = self.uiEpoch
                     let (duressRes, listed) = await Task.detached(priority: .userInitiated) {
                         let (k0, k1) = enclaveRef.unwrapSlotSecretsBase64()
                         var duressReq: [String: Any] = [
@@ -582,7 +596,10 @@ public final class StrongHoldViewModel: ObservableObject {
                         return (res, [FfiItemSummary]())
                     }.value
 
-                    guard self.uiEpoch == startEpoch else { return }
+                    guard self.uiEpoch == startEpoch else {
+                        stronghold_zeroize_now()
+                        return
+                    }
                     if duressRes.ok, let st = duressRes.status {
                         self.status = st
                         self.items = listed
@@ -955,17 +972,27 @@ public final class StrongHoldViewModel: ObservableObject {
     }
 
     /// Streams decrypted `4 MiB` chunks (`StrongHoldFfiClient.readItemChunk`) into a backup-excluded,
-    /// `FileProtectionType.complete` generic `stronghold-export.<ext>` local staging file using
-    /// `<= 4 MiB` RAM so files up to `2 GiB` can be exported cleanly on iOS via
-    /// `UIDocumentPickerViewController`, shredding and deleting the staged file immediately on
-    /// completion, cancellation, lock/wipe, and startup.
+    /// `FileProtectionType.complete` per-operation `export-staging/<UUID>/stronghold-export.<ext>`
+    /// local staging file using `<= 4 MiB` RAM so files up to `2 GiB` can be exported cleanly on iOS
+    /// via `UIDocumentPickerViewController`, shredding and deleting only that operation's `<UUID>`
+    /// subdirectory on completion, cancellation, or error (while lock/wipe and startup shred the
+    /// entire `export-staging` tree).
     public func streamExportItemToDocumentPicker(
         id: String,
         onReadyForPicker: @escaping () -> Void = {}
     ) {
         streamExportTask?.cancel()
-        cleanupStreamExportStaging()
+        if let prevOpDir = pendingStreamExportOpDir {
+            pendingStreamExportOpDir = nil
+            pendingStreamExportURL = nil
+            pendingStreamExportSummary = nil
+            isShowingStreamFileExporter = false
+            Self.shredAndRemoveItem(prevOpDir)
+        }
 
+        let opId = UUID()
+        let opIdString = opId.uuidString
+        activeStreamExportOpId = opId
         let startEpoch = self.uiEpoch
         busy = true
         errorMessage = nil
@@ -973,6 +1000,7 @@ public final class StrongHoldViewModel: ObservableObject {
         transferProgress = 0.0
         transferLabel = "Preparing decrypted stream export..."
         let rootPath = enclave.storageRootPath()
+        let opStagingDir = Self.exportOperationStagingDirectory(rootPath: rootPath, operationId: opIdString)
 
         streamExportTask = Task {
             let outcome: Result<(URL, String, UInt64), NSError> = await Task.detached(priority: .userInitiated) { [weak self] in
@@ -986,11 +1014,10 @@ public final class StrongHoldViewModel: ObservableObject {
                 }
                 let chunkCount = metaRes.chunk_count ?? 0
                 let totalBytes = summary.size_bytes
-                let stagingDir: URL
                 do {
-                    stagingDir = try Self.prepareExportStagingDirectory(rootPath: rootPath)
+                    try Self.prepareExportOperationDirectory(rootPath: rootPath, opStagingDir: opStagingDir)
                 } catch {
-                    Self.shredAndClearExportStaging(rootPath: rootPath)
+                    Self.shredAndRemoveItem(opStagingDir)
                     return .failure(NSError(
                         domain: "StrongHold",
                         code: 2,
@@ -1002,7 +1029,7 @@ public final class StrongHoldViewModel: ObservableObject {
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
                 let fileName = ext.isEmpty ? "stronghold-export.bin" : "stronghold-export.\(ext.lowercased())"
-                let destURL = stagingDir.appendingPathComponent(fileName, isDirectory: false)
+                let destURL = opStagingDir.appendingPathComponent(fileName, isDirectory: false)
 
                 let created = FileManager.default.createFile(
                     atPath: destURL.path,
@@ -1010,8 +1037,7 @@ public final class StrongHoldViewModel: ObservableObject {
                     attributes: [.protectionKey: FileProtectionType.complete]
                 )
                 guard created else {
-                    Self.shredAndRemoveFile(destURL)
-                    Self.shredAndClearExportStaging(rootPath: rootPath)
+                    Self.shredAndRemoveItem(opStagingDir)
                     return .failure(NSError(
                         domain: "StrongHold",
                         code: 2,
@@ -1024,8 +1050,7 @@ public final class StrongHoldViewModel: ObservableObject {
                     var mutableDest = destURL
                     try mutableDest.setResourceValues(rv)
                 } catch {
-                    Self.shredAndRemoveFile(destURL)
-                    Self.shredAndClearExportStaging(rootPath: rootPath)
+                    Self.shredAndRemoveItem(opStagingDir)
                     return .failure(NSError(
                         domain: "StrongHold",
                         code: 2,
@@ -1034,7 +1059,7 @@ public final class StrongHoldViewModel: ObservableObject {
                 }
 
                 guard let output = OutputStream(url: destURL, append: false) else {
-                    Self.shredAndRemoveFile(destURL)
+                    Self.shredAndRemoveItem(opStagingDir)
                     return .failure(NSError(
                         domain: "StrongHold",
                         code: 2,
@@ -1047,7 +1072,7 @@ public final class StrongHoldViewModel: ObservableObject {
                 for chunkIdx in 0..<chunkCount {
                     if Task.isCancelled {
                         output.close()
-                        Self.shredAndRemoveFile(destURL)
+                        Self.shredAndRemoveItem(opStagingDir)
                         return .failure(NSError(
                             domain: "StrongHold",
                             code: 3,
@@ -1059,11 +1084,21 @@ public final class StrongHoldViewModel: ObservableObject {
                         chunkIndex: UInt32(chunkIdx)
                     ) else {
                         output.close()
-                        Self.shredAndRemoveFile(destURL)
+                        Self.shredAndRemoveItem(opStagingDir)
                         return .failure(NSError(
                             domain: "StrongHold",
                             code: 4,
                             userInfo: [NSLocalizedDescriptionKey: "AEAD chunk \(chunkIdx) decryption failed."]
+                        ))
+                    }
+                    if Task.isCancelled {
+                        SecureEnclaveCustody.zeroizeData(&chunkData)
+                        output.close()
+                        Self.shredAndRemoveItem(opStagingDir)
+                        return .failure(NSError(
+                            domain: "StrongHold",
+                            code: 3,
+                            userInfo: [NSLocalizedDescriptionKey: "Streaming export cancelled."]
                         ))
                     }
 
@@ -1086,7 +1121,7 @@ public final class StrongHoldViewModel: ObservableObject {
 
                     if !writeOk {
                         output.close()
-                        Self.shredAndRemoveFile(destURL)
+                        Self.shredAndRemoveItem(opStagingDir)
                         return .failure(NSError(
                             domain: "StrongHold",
                             code: 5,
@@ -1104,7 +1139,8 @@ public final class StrongHoldViewModel: ObservableObject {
 
                     if let strongSelf = self {
                         await MainActor.run {
-                            guard strongSelf.uiEpoch == startEpoch else { return }
+                            guard strongSelf.uiEpoch == startEpoch,
+                                  strongSelf.activeStreamExportOpId == opId else { return }
                             strongSelf.transferProgress = pct
                             strongSelf.transferLabel = label
                         }
@@ -1113,7 +1149,7 @@ public final class StrongHoldViewModel: ObservableObject {
                 output.close()
 
                 guard exportedBytes == totalBytes else {
-                    Self.shredAndRemoveFile(destURL)
+                    Self.shredAndRemoveItem(opStagingDir)
                     return .failure(NSError(
                         domain: "StrongHold",
                         code: 6,
@@ -1124,10 +1160,11 @@ public final class StrongHoldViewModel: ObservableObject {
             }.value
 
             guard self.uiEpoch == startEpoch else {
-                if case .success(let (url, _, _)) = outcome {
-                    Self.shredAndRemoveFile(url)
-                }
-                Self.shredAndClearExportStaging(rootPath: rootPath)
+                Self.shredAndRemoveItem(opStagingDir)
+                return
+            }
+            guard self.activeStreamExportOpId == opId, !Task.isCancelled else {
+                Self.shredAndRemoveItem(opStagingDir)
                 return
             }
 
@@ -1135,16 +1172,18 @@ public final class StrongHoldViewModel: ObservableObject {
             self.transferProgress = nil
             self.transferLabel = nil
             self.streamExportTask = nil
+            self.activeStreamExportOpId = nil
 
             switch outcome {
             case .success(let (url, title, bytes)):
                 self.activeDetail = nil
+                self.pendingStreamExportOpDir = opStagingDir
                 self.pendingStreamExportURL = url
                 self.pendingStreamExportSummary = (title, bytes)
                 onReadyForPicker()
                 self.isShowingStreamFileExporter = true
             case .failure(let err):
-                self.cleanupStreamExportStaging()
+                Self.shredAndRemoveItem(opStagingDir)
                 if !Task.isCancelled {
                     self.errorMessage = err.localizedDescription
                 }
@@ -1154,10 +1193,17 @@ public final class StrongHoldViewModel: ObservableObject {
 
     public func finishStreamExportPicker(completed: Bool) {
         let summaryInfo = pendingStreamExportSummary
+        let finishedOpDir = pendingStreamExportOpDir
+        let finishedURL = pendingStreamExportURL
+        pendingStreamExportOpDir = nil
         pendingStreamExportSummary = nil
         pendingStreamExportURL = nil
         isShowingStreamFileExporter = false
-        cleanupStreamExportStaging()
+        if let dir = finishedOpDir {
+            Self.shredAndRemoveItem(dir)
+        } else if let url = finishedURL {
+            Self.shredAndRemoveFile(url)
+        }
 
         if completed, let (title, bytes) = summaryInfo {
             transientMessage = "Stream-exported \(title) (\(Self.formatTransferBytes(bytes))) with <= 4 MiB RAM."
@@ -1450,20 +1496,48 @@ public final class StrongHoldViewModel: ObservableObject {
         return nonHidden.isEmpty ? "stronghold-export.bin" : String(nonHidden)
     }
 
-    nonisolated private static func prepareExportStagingDirectory(rootPath: String) throws -> URL {
-        let stagingDir = URL(fileURLWithPath: rootPath, isDirectory: true)
+    nonisolated private static func exportOperationStagingDirectory(
+        rootPath: String,
+        operationId: String
+    ) -> URL {
+        URL(fileURLWithPath: rootPath, isDirectory: true)
             .appendingPathComponent("export-staging", isDirectory: true)
-        shredAndClearExportStaging(rootPath: rootPath)
+            .appendingPathComponent(operationId, isDirectory: true)
+    }
+
+    nonisolated private static func prepareExportOperationDirectory(
+        rootPath: String,
+        opStagingDir: URL
+    ) throws {
+        let baseStagingDir = URL(fileURLWithPath: rootPath, isDirectory: true)
+            .appendingPathComponent("export-staging", isDirectory: true)
         try FileManager.default.createDirectory(
-            at: stagingDir,
+            at: baseStagingDir,
             withIntermediateDirectories: true,
             attributes: [.protectionKey: FileProtectionType.complete]
         )
-        var rv = URLResourceValues()
-        rv.isExcludedFromBackup = true
-        var mutableDir = stagingDir
-        try mutableDir.setResourceValues(rv)
-        return stagingDir
+        try FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.complete],
+            ofItemAtPath: baseStagingDir.path
+        )
+        var baseRv = URLResourceValues()
+        baseRv.isExcludedFromBackup = true
+        var mutableBaseDir = baseStagingDir
+        try mutableBaseDir.setResourceValues(baseRv)
+
+        try FileManager.default.createDirectory(
+            at: opStagingDir,
+            withIntermediateDirectories: true,
+            attributes: [.protectionKey: FileProtectionType.complete]
+        )
+        try FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.complete],
+            ofItemAtPath: opStagingDir.path
+        )
+        var opRv = URLResourceValues()
+        opRv.isExcludedFromBackup = true
+        var mutableOpDir = opStagingDir
+        try mutableOpDir.setResourceValues(opRv)
     }
 
     nonisolated private static func shredAndRemoveFile(_ url: URL) {
@@ -1488,19 +1562,30 @@ public final class StrongHoldViewModel: ObservableObject {
         try? FileManager.default.removeItem(at: url)
     }
 
+    nonisolated private static func shredAndRemoveItem(_ url: URL) {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
+            return
+        }
+        if isDir.boolValue {
+            if let children = try? FileManager.default.contentsOfDirectory(
+                at: url,
+                includingPropertiesForKeys: nil
+            ) {
+                for child in children {
+                    shredAndRemoveItem(child)
+                }
+            }
+            try? FileManager.default.removeItem(at: url)
+        } else {
+            shredAndRemoveFile(url)
+        }
+    }
+
     nonisolated private static func shredAndClearExportStaging(rootPath: String) {
         let stagingDir = URL(fileURLWithPath: rootPath, isDirectory: true)
             .appendingPathComponent("export-staging", isDirectory: true)
-        guard FileManager.default.fileExists(atPath: stagingDir.path) else { return }
-        if let children = try? FileManager.default.contentsOfDirectory(
-            at: stagingDir,
-            includingPropertiesForKeys: nil
-        ) {
-            for child in children {
-                shredAndRemoveFile(child)
-            }
-        }
-        try? FileManager.default.removeItem(at: stagingDir)
+        shredAndRemoveItem(stagingDir)
     }
 
     nonisolated private static func mimeForURL(_ url: URL) -> String {

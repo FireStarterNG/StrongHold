@@ -94,7 +94,7 @@ fun ProvisioningScreen(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "StrongHold v0.2.2",
+                    text = "StrongHold v0.2.3",
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.primary

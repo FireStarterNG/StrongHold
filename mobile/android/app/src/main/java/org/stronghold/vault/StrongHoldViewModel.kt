@@ -133,6 +133,7 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
                 Triple(res, enclave.detectSiliconTier(), enclave.isBiometricTrapConfigured())
             }
             if (uiEpoch.get() != startEpoch) {
+                StrongHoldBridge.zeroizeNow()
                 _uiState.update { it.copy(ready = true, siliconTier = tier, biometricTrapArmed = bioArmed) }
                 return@launch
             }
@@ -209,6 +210,7 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
             return
         }
 
+        val startEpoch = uiEpoch.get()
         _uiState.update { it.copy(busy = true, errorMessage = null, transientMessage = null) }
         viewModelScope.launch {
             val lowRam = isLowRamDevice()
@@ -226,6 +228,10 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
                 )
                 val listRes = if (res.ok) StrongHoldBridge.listItems("", null) else null
                 Triple(res, secrets.tier, listRes?.items ?: emptyList())
+            }
+            if (uiEpoch.get() != startEpoch) {
+                StrongHoldBridge.zeroizeNow()
+                return@launch
             }
             val (res, tier, items) = outcome
             if (res.ok && res.status != null) {
@@ -291,7 +297,10 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
                     unlockRes to emptyList()
                 }
             }
-            if (uiEpoch.get() != startEpoch) return@launch
+            if (uiEpoch.get() != startEpoch) {
+                StrongHoldBridge.zeroizeNow()
+                return@launch
+            }
             if (res.ok && res.status != null) {
                 // Zero-panic seamless transition regardless of Primary or Decoy unlock!
                 _uiState.update {
@@ -357,7 +366,10 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
                     duressRes to emptyList()
                 }
             }
-            if (uiEpoch.get() != startEpoch) return@launch
+            if (uiEpoch.get() != startEpoch) {
+                StrongHoldBridge.zeroizeNow()
+                return@launch
+            }
             if (res.ok && res.status != null) {
                 _uiState.update {
                     it.copy(
@@ -850,15 +862,22 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
                 var exportedBytes = 0L
 
                 try {
+                    var lockedMidExport = false
                     val wrote = appContext.contentResolver.openOutputStream(targetUri)?.use { output ->
                         for (chunkIdx in 0 until chunkCount) {
                             ensureActive()
                             if (uiEpoch.get() != startEpoch) {
-                                throw IllegalStateException("Vault locked during streaming export.")
+                                lockedMidExport = true
+                                break
                             }
                             val chunk = StrongHoldBridge.readItemChunkBytes(itemId, chunkIdx)
                                 ?: throw IllegalStateException("AEAD chunk $chunkIdx decryption failed.")
                             try {
+                                if (uiEpoch.get() != startEpoch) {
+                                    chunk.fill(0)
+                                    lockedMidExport = true
+                                    break
+                                }
                                 if (chunk.isNotEmpty()) {
                                     output.write(chunk)
                                     exportedBytes += chunk.size
@@ -882,11 +901,15 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
                                 }
                             }
                         }
-                        output.flush()
+                        if (!lockedMidExport) {
+                            output.flush()
+                        }
                         true
                     } ?: false
 
-                    if (!wrote) {
+                    if (lockedMidExport) {
+                        Result.failure(IllegalStateException("Vault locked during streaming export."))
+                    } else if (!wrote) {
                         Result.failure(IllegalStateException("Unable to open destination file stream."))
                     } else {
                         Result.success(summary.title to exportedBytes)

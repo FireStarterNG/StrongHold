@@ -178,6 +178,25 @@ struct ColdBootDuressRecovery {
     record: DuressPendingRecord,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ColdBootMarkerOutcome {
+    None,
+    Recoverable { alias_index: u8, op_id: [u8; 16] },
+    CorruptFenced,
+}
+
+impl ColdBootMarkerOutcome {
+    const fn is_pending(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+enum DuressMarkerReadOutcome {
+    NotMarker,
+    Recovered(DuressPendingRecord),
+    CorruptAuthenticated,
+}
+
 /// Unwrapped Decoy credentials held in volatile Rust RAM between Phase 1 (silicon deletion directive)
 /// and Phase 2 (`confirm_duress_shred`) without opening `UnlockedSession` prematurely.
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -372,6 +391,7 @@ pub struct StrongHoldEngine {
     session: Option<UnlockedSession>,
     pending_duress: Option<PendingDuressState>,
     pending_duress_recovery: Option<ColdBootDuressRecovery>,
+    pending_corrupt_duress_marker: Option<[u8; 16]>,
     active_streams: BTreeMap<[u8; 16], ActiveUploadStream>,
     unlock_ticket: u64,
 }
@@ -407,6 +427,7 @@ impl StrongHoldEngine {
             session: None,
             pending_duress: None,
             pending_duress_recovery: None,
+            pending_corrupt_duress_marker: None,
             active_streams: BTreeMap::new(),
             unlock_ticket: 0,
         }
@@ -430,6 +451,7 @@ impl StrongHoldEngine {
             if let Some(mut rec) = self.pending_duress_recovery.take() {
                 rec.zeroize();
             }
+            self.pending_corrupt_duress_marker = None;
             self.storage_root = Some(root);
         }
     }
@@ -494,11 +516,15 @@ impl StrongHoldEngine {
             *slot = None;
         }
         let directive = match detect_res? {
-            Some((alias_index, op_id)) => HardwareDirective::RotateAliasToChaff {
-                alias_index,
-                op_id: Some(hex_encode_16(&op_id)),
-            },
-            None => HardwareDirective::None,
+            ColdBootMarkerOutcome::Recoverable { alias_index, op_id } => {
+                HardwareDirective::RotateAliasToChaff {
+                    alias_index,
+                    op_id: Some(hex_encode_16(&op_id)),
+                }
+            }
+            ColdBootMarkerOutcome::CorruptFenced | ColdBootMarkerOutcome::None => {
+                HardwareDirective::None
+            }
         };
         Ok((self.status()?, directive))
     }
@@ -520,7 +546,9 @@ impl StrongHoldEngine {
     }
 
     fn has_duress_pending(&self) -> bool {
-        self.pending_duress.is_some() || self.pending_duress_recovery.is_some()
+        self.pending_duress.is_some()
+            || self.pending_duress_recovery.is_some()
+            || self.pending_corrupt_duress_marker.is_some()
     }
 
     /// Synchronously zeroizes and drops all unlocked session keys, pending unwrapped duress
@@ -597,12 +625,15 @@ impl StrongHoldEngine {
         &mut self,
         hw_secrets: &[Option<[u8; 32]>; 2],
         rng: &mut dyn Csprng,
-    ) -> Result<Option<(u8, [u8; 16])>, CoreError> {
+    ) -> Result<ColdBootMarkerOutcome, CoreError> {
         if let Some(existing) = &self.pending_duress_recovery {
-            return Ok(Some((
-                existing.record.primary_alias_index,
-                existing.record.op_id,
-            )));
+            return Ok(ColdBootMarkerOutcome::Recoverable {
+                alias_index: existing.record.primary_alias_index,
+                op_id: existing.record.op_id,
+            });
+        }
+        if self.pending_corrupt_duress_marker.is_some() {
+            return Ok(ColdBootMarkerOutcome::CorruptFenced);
         }
 
         let store_dir = self.store_dir()?;
@@ -615,14 +646,14 @@ impl StrongHoldEngine {
         }
 
         if !mpath.is_file() || !store_dir.is_dir() {
-            return Ok(None);
+            return Ok(ColdBootMarkerOutcome::None);
         }
 
         let _ = sweep_stale_temp_files(&store_dir, rng);
 
         let raw_hdr = fs::read(&mpath).map_err(|_| StoreError::Io)?;
         let Ok(hdr) = ManifestHeader::from_bytes(&raw_hdr) else {
-            return Ok(None);
+            return Ok(ColdBootMarkerOutcome::None);
         };
         let vid = hdr.vault_instance_id();
 
@@ -635,23 +666,35 @@ impl StrongHoldEngine {
             candidate_keys.push(derive_test_fallback_marker_key(&vid)?);
         }
         if candidate_keys.is_empty() {
-            return Ok(None);
+            return Ok(ColdBootMarkerOutcome::None);
         }
 
+        let mut corrupt_authenticated_blk: Option<[u8; 16]> = None;
         for blk_id in list_block_ids(&store_dir)? {
-            if let Some(rec) =
-                try_read_duress_marker_block(&store_dir, &vid, &blk_id, &candidate_keys)
-            {
-                let alias = rec.primary_alias_index;
-                let op_id = rec.op_id;
-                self.pending_duress_recovery = Some(ColdBootDuressRecovery {
-                    marker_block_id: blk_id,
-                    record: rec,
-                });
-                return Ok(Some((alias, op_id)));
+            match try_read_duress_marker_block(&store_dir, &vid, &blk_id, &candidate_keys) {
+                DuressMarkerReadOutcome::NotMarker => {}
+                DuressMarkerReadOutcome::Recovered(rec) => {
+                    let alias_index = rec.primary_alias_index;
+                    let op_id = rec.op_id;
+                    self.pending_corrupt_duress_marker = None;
+                    self.pending_duress_recovery = Some(ColdBootDuressRecovery {
+                        marker_block_id: blk_id,
+                        record: rec,
+                    });
+                    return Ok(ColdBootMarkerOutcome::Recoverable { alias_index, op_id });
+                }
+                DuressMarkerReadOutcome::CorruptAuthenticated => {
+                    if corrupt_authenticated_blk.is_none() {
+                        corrupt_authenticated_blk = Some(blk_id);
+                    }
+                }
             }
         }
-        Ok(None)
+        if let Some(blk_id) = corrupt_authenticated_blk {
+            self.pending_corrupt_duress_marker = Some(blk_id);
+            return Ok(ColdBootMarkerOutcome::CorruptFenced);
+        }
+        Ok(ColdBootMarkerOutcome::None)
     }
 
     /// Provisions a new Chameleon Dual-Slot vault (`manifest.bin` + uniform `.blk` pool + chaff blocks)
@@ -843,6 +886,25 @@ impl StrongHoldEngine {
         self.unlock_with_passphrase_and_rng(passphrase, hw_secrets, &mut rng)
     }
 
+    /// Passphrase unlock with an abort predicate forwarded into Quick-Drop sweeps.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] on wrong credentials or storage error.
+    pub fn unlock_with_passphrase_cancellable(
+        &mut self,
+        passphrase: &[u8],
+        hw_secrets: [Option<[u8; 32]>; 2],
+        should_abort: &dyn Fn() -> bool,
+    ) -> Result<(VaultStatus, HardwareDirective), CoreError> {
+        let mut rng = OsCsprng;
+        self.unlock_with_passphrase_with_rng_and_abort(
+            passphrase,
+            hw_secrets,
+            should_abort,
+            &mut rng,
+        )
+    }
+
     /// Testable RNG-injected passphrase unlock.
     ///
     /// # Errors
@@ -850,7 +912,17 @@ impl StrongHoldEngine {
     pub fn unlock_with_passphrase_and_rng(
         &mut self,
         passphrase: &[u8],
+        hw_secrets: [Option<[u8; 32]>; 2],
+        rng: &mut dyn Csprng,
+    ) -> Result<(VaultStatus, HardwareDirective), CoreError> {
+        self.unlock_with_passphrase_with_rng_and_abort(passphrase, hw_secrets, &|| false, rng)
+    }
+
+    fn unlock_with_passphrase_with_rng_and_abort(
+        &mut self,
+        passphrase: &[u8],
         mut hw_secrets: [Option<[u8; 32]>; 2],
+        should_abort: &dyn Fn() -> bool,
         rng: &mut dyn Csprng,
     ) -> Result<(VaultStatus, HardwareDirective), CoreError> {
         self.lock_and_zeroize();
@@ -862,7 +934,7 @@ impl StrongHoldEngine {
         }
         let had_pending_duress = self
             .detect_cold_boot_duress_marker(&hw_secrets, rng)?
-            .is_some()
+            .is_pending()
             || self.has_duress_pending();
         let raw = match fs::read(&mpath) {
             Ok(b) => b,
@@ -896,6 +968,7 @@ impl StrongHoldEngine {
             unwrapped.payload,
             &hw_secrets,
             None,
+            should_abort,
             rng,
         );
         zeroize_hw_pair(&mut hw_secrets);
@@ -935,7 +1008,7 @@ impl StrongHoldEngine {
         }
         let had_interrupted_duress = self
             .detect_cold_boot_duress_marker(hw_secrets, &mut rng)?
-            .is_some()
+            .is_pending()
             || self.has_duress_pending();
         let raw = fs::read(&mpath).map_err(|_| StoreError::Io)?;
         let hdr = ManifestHeader::from_bytes(&raw)?;
@@ -959,6 +1032,34 @@ impl StrongHoldEngine {
         hw_secrets: &[Option<[u8; 32]>; 2],
         unwrapped: stronghold_store::UnwrappedCompartment,
     ) -> Result<(VaultStatus, HardwareDirective), CoreError> {
+        self.complete_passphrase_unlock_cancellable(
+            expected_root,
+            expected_vault_id,
+            had_interrupted_duress,
+            expected_ticket,
+            hw_secrets,
+            unwrapped,
+            &|| false,
+        )
+    }
+
+    /// Cancellable variant of [`Self::complete_passphrase_unlock`] checking `should_abort`
+    /// between Quick-Drop envelopes and `4 MiB` `ChunkedV2` chunks during sweep.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if the ticket is stale, storage changed, interrupted duress forbids
+    /// Primary, or I/O fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_passphrase_unlock_cancellable(
+        &mut self,
+        expected_root: &Path,
+        expected_vault_id: &[u8; 32],
+        had_interrupted_duress: bool,
+        expected_ticket: u64,
+        hw_secrets: &[Option<[u8; 32]>; 2],
+        unwrapped: stronghold_store::UnwrappedCompartment,
+        should_abort: &dyn Fn() -> bool,
+    ) -> Result<(VaultStatus, HardwareDirective), CoreError> {
         if self.unlock_ticket != expected_ticket {
             return Err(CoreError::Unauthorized);
         }
@@ -976,7 +1077,7 @@ impl StrongHoldEngine {
             || self.has_duress_pending()
             || self
                 .detect_cold_boot_duress_marker(hw_secrets, &mut rng)?
-                .is_some();
+                .is_pending();
         if pending_now && unwrapped.payload.role == CompartmentRole::Primary {
             return Err(CoreError::Unauthorized);
         }
@@ -987,6 +1088,7 @@ impl StrongHoldEngine {
             unwrapped.payload,
             hw_secrets,
             None,
+            should_abort,
             &mut rng,
         )
     }
@@ -1082,10 +1184,12 @@ impl StrongHoldEngine {
             unwrapped.payload,
             hw_secrets,
             fallback_bio_hw,
+            &|| false,
             rng,
         )
     }
 
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn finish_unlock(
         &mut self,
         hdr: &ManifestHeader,
@@ -1093,6 +1197,7 @@ impl StrongHoldEngine {
         payload: SlotPayload,
         hw_secrets: &[Option<[u8; 32]>; 2],
         fallback_bio_hw: Option<[u8; 32]>,
+        should_abort: &dyn Fn() -> bool,
         rng: &mut dyn Csprng,
     ) -> Result<(VaultStatus, HardwareDirective), CoreError> {
         let store_dir = self.store_dir()?;
@@ -1120,6 +1225,7 @@ impl StrongHoldEngine {
                     &mut catalog,
                     None,
                     &mut |_| true,
+                    should_abort,
                     rng,
                 );
 
@@ -1194,6 +1300,7 @@ impl StrongHoldEngine {
                     r.zeroize();
                     id
                 });
+                let previous_corrupt_marker = self.pending_corrupt_duress_marker.take();
 
                 let mut marker_block_id = [0u8; 16];
                 rng.fill_bytes(&mut marker_block_id)?;
@@ -1246,6 +1353,12 @@ impl StrongHoldEngine {
                 {
                     let _ = shred_and_unlink(&block_path(&store_dir, &prev_id), rng);
                 }
+                if let Some(corrupt_id) = previous_corrupt_marker
+                    && corrupt_id != marker_block_id
+                    && Some(corrupt_id) != previous_marker
+                {
+                    let _ = shred_and_unlink(&block_path(&store_dir, &corrupt_id), rng);
+                }
 
                 let op_id_hex = hex_encode_16(&op_id);
                 self.pending_duress = Some(PendingDuressState {
@@ -1287,6 +1400,19 @@ impl StrongHoldEngine {
         self.confirm_duress_shred_with_rng(op_id, &mut rng)
     }
 
+    /// Cancellable Phase 2 duress confirmation entrypoint checking `should_abort` during Quick-Drop sweeps.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if no duress operation is pending, `op_id` mismatches, or I/O fails.
+    pub fn confirm_duress_shred_cancellable(
+        &mut self,
+        op_id: Option<&str>,
+        should_abort: &dyn Fn() -> bool,
+    ) -> Result<VaultStatus, CoreError> {
+        let mut rng = OsCsprng;
+        self.confirm_duress_shred_with_rng_and_abort(op_id, should_abort, &mut rng)
+    }
+
     /// Testable RNG-injected Phase 2 duress confirmation entrypoint.
     ///
     /// # Errors
@@ -1296,10 +1422,26 @@ impl StrongHoldEngine {
         op_id: Option<&str>,
         rng: &mut dyn Csprng,
     ) -> Result<VaultStatus, CoreError> {
+        self.confirm_duress_shred_with_rng_and_abort(op_id, &|| false, rng)
+    }
+
+    /// Testable RNG-injected & abort-aware Phase 2 duress confirmation entrypoint.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if no duress operation is pending, `op_id` is missing/mismatched, or I/O fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn confirm_duress_shred_with_rng_and_abort(
+        &mut self,
+        op_id: Option<&str>,
+        should_abort: &dyn Fn() -> bool,
+        rng: &mut dyn Csprng,
+    ) -> Result<VaultStatus, CoreError> {
         let expected_op_id = if let Some(pending) = &self.pending_duress {
             pending.op_id
         } else if let Some(rec) = &self.pending_duress_recovery {
             rec.record.op_id
+        } else if self.pending_corrupt_duress_marker.is_some() {
+            return Err(CoreError::Unauthorized);
         } else {
             return Err(CoreError::InvalidInput("no_duress_pending"));
         };
@@ -1355,12 +1497,13 @@ impl StrongHoldEngine {
 
             // Sweep any pending Quick-Drop blocks encrypted to Decoy's ML-KEM-768+X25519 key,
             // re-sealing the crash marker whenever Decoy's live block set grows.
-            sweep_quick_drops_and_reseal_marker(
+            sweep_quick_drops_and_reseal_marker_cancellable(
                 &store_dir,
                 pending,
                 &vmk,
                 &pq_kem,
                 &mut catalog,
+                should_abort,
                 rng,
             );
 
@@ -1372,10 +1515,15 @@ impl StrongHoldEngine {
             )?;
             write_synced(&mpath, hdr.as_bytes())?;
 
-            // 2. Shred all complement .blk files while keeping marker_block_id durable until the final unlink
+            // 2. Shred all complement .blk files while keeping marker_block_id durable until the final unlink,
+            //    and preserving any authenticated Decoy Quick-Drop envelopes/chunks that could not be committed
+            //    to `catalog` during the sweep (due to CatalogCapacityExceeded, transient I/O, or abort).
             let marker_block_id = pending.marker_block_id;
             let mut decoy_keep = catalog.live_block_set(pending.payload.index_block_id);
             decoy_keep.insert(marker_block_id);
+            let unadopted_decoy_drops =
+                pending_quick_drop_block_ids(&store_dir, &pending.vault_id, &pq_kem, &decoy_keep);
+            decoy_keep.extend(unadopted_decoy_drops);
             let _ = shred_complement_blocks(&store_dir, &decoy_keep, rng)?;
 
             // 3. Re-seed 2 fresh CSPRNG chaff .blk files, then shred & unlink the crash marker LAST
@@ -1393,6 +1541,7 @@ impl StrongHoldEngine {
             if let Some(mut stale_rec) = self.pending_duress_recovery.take() {
                 stale_rec.zeroize();
             }
+            self.pending_corrupt_duress_marker = None;
 
             // 4. Open UnlockedSession(Decoy)
             self.session = Some(UnlockedSession {
@@ -2267,12 +2416,33 @@ fn pending_quick_drop_block_ids(
     pending
 }
 
+#[cfg(test)]
 fn sweep_quick_drops_and_reseal_marker(
     store_dir: &Path,
     pending: &mut PendingDuressState,
     vmk: &Key32,
     pq_kem: &PqKemKeypair,
     catalog: &mut VaultCatalog,
+    rng: &mut dyn Csprng,
+) {
+    sweep_quick_drops_and_reseal_marker_cancellable(
+        store_dir,
+        pending,
+        vmk,
+        pq_kem,
+        catalog,
+        &|| false,
+        rng,
+    );
+}
+
+fn sweep_quick_drops_and_reseal_marker_cancellable(
+    store_dir: &Path,
+    pending: &mut PendingDuressState,
+    vmk: &Key32,
+    pq_kem: &PqKemKeypair,
+    catalog: &mut VaultCatalog,
+    should_abort: &dyn Fn() -> bool,
     rng: &mut dyn Csprng,
 ) {
     let index_block_id = pending.payload.index_block_id;
@@ -2323,6 +2493,7 @@ fn sweep_quick_drops_and_reseal_marker(
         catalog,
         Some(marker_block_id),
         &mut keep_guard,
+        should_abort,
         rng,
     );
 }
@@ -2337,6 +2508,7 @@ fn sweep_quick_drops_into_catalog(
     catalog: &mut VaultCatalog,
     excluded_blk: Option<[u8; 16]>,
     keep_guard: &mut dyn FnMut(&BTreeSet<[u8; 16]>) -> bool,
+    should_abort: &dyn Fn() -> bool,
     rng: &mut dyn Csprng,
 ) {
     let mut live = catalog.live_block_set(*index_block_id);
@@ -2344,12 +2516,18 @@ fn sweep_quick_drops_into_catalog(
         return;
     };
     for blk_id in all_blks {
+        if should_abort() {
+            break;
+        }
         if excluded_blk == Some(blk_id) || live.contains(&blk_id) {
             continue;
         }
         let Ok(opened) = try_open_quick_drop_block(store_dir, vault_id, &blk_id, pq_kem) else {
             continue;
         };
+        if should_abort() {
+            break;
+        }
         match opened {
             OpenedQuickDrop::InlineV1(qd) => {
                 let cleaned_data = Zeroizing::new(if qd.kind == ItemKind::Photo {
@@ -2375,7 +2553,12 @@ fn sweep_quick_drops_into_catalog(
                 };
                 let mut new_chunks = Vec::with_capacity(slices.len());
                 let mut write_ok = true;
+                let mut aborted = false;
                 for slice in slices {
+                    if should_abort() {
+                        aborted = true;
+                        break;
+                    }
                     match VaultCatalog::write_encrypted_stream_block(
                         store_dir, vault_id, &qd_dek, slice, rng,
                     ) {
@@ -2386,9 +2569,17 @@ fn sweep_quick_drops_into_catalog(
                         }
                     }
                 }
+                if aborted {
+                    let _ = shred_block_ids(store_dir, &new_chunks, rng);
+                    break;
+                }
                 if !write_ok {
                     let _ = shred_block_ids(store_dir, &new_chunks, rng);
                     continue;
+                }
+                if should_abort() {
+                    let _ = shred_block_ids(store_dir, &new_chunks, rng);
+                    break;
                 }
                 let mut proposed_live = live.clone();
                 for cid in &new_chunks {
@@ -2438,30 +2629,47 @@ fn sweep_quick_drops_into_catalog(
                 } else {
                     qd.size_bytes.div_ceil(STREAM_CHUNK_PLAIN_MAX as u64)
                 };
+                if qd.size_bytes > MAX_ITEM_PAYLOAD_BYTES
+                    || (qd.chunk_blocks.len() as u64) != expected_chunks
+                {
+                    continue;
+                }
                 let qd_dek = Key32::from_bytes(qd.raw_dek);
                 let mut seen_chunks = BTreeSet::new();
                 let mut remaining = qd.size_bytes;
-                let valid_chunks = qd.size_bytes <= MAX_ITEM_PAYLOAD_BYTES
-                    && (qd.chunk_blocks.len() as u64) == expected_chunks
-                    && qd.chunk_blocks.iter().all(|cid| {
-                        let expected_plain_len = if qd.size_bytes == 0 {
-                            0
-                        } else {
-                            let take = remaining.min(STREAM_CHUNK_PLAIN_MAX as u64);
-                            remaining -= take;
-                            take
-                        };
-                        cid != &blk_id
-                            && excluded_blk != Some(*cid)
-                            && !live.contains(cid)
-                            && seen_chunks.insert(*cid)
-                            && read_bounded_payload_block(store_dir, vault_id, cid, &qd_dek)
-                                .is_ok_and(|plain| plain.len() as u64 == expected_plain_len)
-                    })
-                    && remaining == 0;
-
-                if !valid_chunks {
+                let mut aborted = false;
+                let mut valid_chunks = true;
+                for cid in &qd.chunk_blocks {
+                    if should_abort() {
+                        aborted = true;
+                        break;
+                    }
+                    let expected_plain_len = if qd.size_bytes == 0 {
+                        0
+                    } else {
+                        let take = remaining.min(STREAM_CHUNK_PLAIN_MAX as u64);
+                        remaining -= take;
+                        take
+                    };
+                    if cid == &blk_id
+                        || excluded_blk == Some(*cid)
+                        || live.contains(cid)
+                        || !seen_chunks.insert(*cid)
+                        || !read_bounded_payload_block(store_dir, vault_id, cid, &qd_dek)
+                            .is_ok_and(|plain| plain.len() as u64 == expected_plain_len)
+                    {
+                        valid_chunks = false;
+                        break;
+                    }
+                }
+                if aborted {
+                    break;
+                }
+                if !valid_chunks || remaining != 0 {
                     continue;
+                }
+                if should_abort() {
+                    break;
                 }
 
                 let mut proposed_live = live.clone();
@@ -2587,37 +2795,64 @@ fn try_read_duress_marker_block(
     vault_id: &[u8; 32],
     block_id: &[u8; 16],
     candidate_keys: &[Key32],
-) -> Option<DuressPendingRecord> {
-    let mut f = File::open(block_path(store_dir, block_id)).ok()?;
-    let file_len = f.metadata().ok()?.len();
+) -> DuressMarkerReadOutcome {
+    let Ok(mut f) = File::open(block_path(store_dir, block_id)) else {
+        return DuressMarkerReadOutcome::NotMarker;
+    };
+    let Ok(file_len) = f.metadata().map(|m| m.len()) else {
+        return DuressMarkerReadOutcome::NotMarker;
+    };
     let max_marker_bytes = MAX_DURESS_MARKER_BYTES as u64;
-    if file_len < (PAGE_BYTES as u64)
-        || file_len > max_marker_bytes
-        || !file_len.is_multiple_of(PAGE_BYTES as u64)
-    {
-        return None;
+    if file_len < (PAGE_BYTES as u64) || file_len > max_marker_bytes {
+        return DuressMarkerReadOutcome::NotMarker;
     }
-    let total_pages = u32::try_from(file_len / (PAGE_BYTES as u64)).ok()?;
+    let Ok(min_pages) = u32::try_from(file_len.div_ceil(PAGE_BYTES as u64)) else {
+        return DuressMarkerReadOutcome::NotMarker;
+    };
     let mut first_page = [0u8; PAGE_BYTES];
-    f.read_exact(&mut first_page).ok()?;
+    if f.read_exact(&mut first_page).is_err() {
+        return DuressMarkerReadOutcome::NotMarker;
+    }
 
-    let matched_key = candidate_keys.iter().find(|key| {
-        verify_first_page_only(key, vault_id, block_id, &first_page, total_pages).is_ok()
-    })?;
+    let max_probe_pages = min_pages.max(8);
+    let mut matched: Option<(&Key32, u32)> = None;
+    'probe: for cand_pages in min_pages..=max_probe_pages {
+        for key in candidate_keys {
+            if verify_first_page_only(key, vault_id, block_id, &first_page, cand_pages).is_ok() {
+                matched = Some((key, cand_pages));
+                break 'probe;
+            }
+        }
+    }
+    let Some((matched_key, authed_total_pages)) = matched else {
+        return DuressMarkerReadOutcome::NotMarker;
+    };
 
-    let full_len = usize::try_from(file_len).ok()?;
+    // `derive_duress_hw_marker_key` uses a dedicated `"duress.marker.hw.v2"` domain label, so only
+    // a genuine hardware-keyed duress marker can authenticate page 0. Any truncated/unaligned tail,
+    // corrupted subsequent page, or JSON decode failure must fail closed rather than clearing duress!
+    if authed_total_pages != min_pages || !file_len.is_multiple_of(PAGE_BYTES as u64) {
+        return DuressMarkerReadOutcome::CorruptAuthenticated;
+    }
+    let Ok(full_len) = usize::try_from(file_len) else {
+        return DuressMarkerReadOutcome::CorruptAuthenticated;
+    };
     let mut disk = vec![0u8; full_len];
     disk[..PAGE_BYTES].copy_from_slice(&first_page);
-    if full_len > PAGE_BYTES {
-        f.read_exact(&mut disk[PAGE_BYTES..]).ok()?;
+    if full_len > PAGE_BYTES && f.read_exact(&mut disk[PAGE_BYTES..]).is_err() {
+        return DuressMarkerReadOutcome::CorruptAuthenticated;
     }
 
-    let plain = decode_pages(matched_key, vault_id, block_id, &disk).ok()?;
-    let rec: DuressPendingRecord = serde_json::from_slice(&plain).ok()?;
+    let Ok(plain) = decode_pages(matched_key, vault_id, block_id, &disk) else {
+        return DuressMarkerReadOutcome::CorruptAuthenticated;
+    };
+    let Ok(rec) = serde_json::from_slice::<DuressPendingRecord>(&plain) else {
+        return DuressMarkerReadOutcome::CorruptAuthenticated;
+    };
     if rec.version != 2 || rec.primary_slot_index > 1 || rec.primary_alias_index > 1 {
-        return None;
+        return DuressMarkerReadOutcome::CorruptAuthenticated;
     }
-    Some(rec)
+    DuressMarkerReadOutcome::Recovered(rec)
 }
 
 fn write_chaff_blocks(

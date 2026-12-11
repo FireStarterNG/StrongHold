@@ -1030,3 +1030,366 @@ fn strict_marker_key_rejects_missing_slot_hw_even_with_bio_secret() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn truncated_multipage_duress_marker_still_fences_primary_on_cold_boot() {
+    let tmp = neutral_temp_dir("corrupt_2page_marker");
+    let mut rng = DeterministicCsprng::from_seed([0x93; 32]);
+    let hw0 = [0x31; 32];
+    let hw1 = [0x42; 32];
+    let hw = [Some(hw0), Some(hw1)];
+    let store_dir = tmp.join("store");
+
+    let marker_id: [u8; 16];
+    let intact_two_page_bytes: Vec<u8>;
+    {
+        let mut engine = StrongHoldEngine::new();
+        engine
+            .init_storage_with_hw_and_rng(tmp.clone(), hw, &mut rng)
+            .unwrap();
+        engine
+            .provision_vault_with_rng(
+                ProvisionRequest {
+                    primary_passphrase: b"primary-fenced-by-corrupt-marker",
+                    duress_passphrase: Some(b"654321"),
+                    arm_biometric_duress_trap: false,
+                    seed_sample_decoy_items: true,
+                    hw_secrets: [hw0, hw1],
+                    bio_duress_hw_secret: None,
+                    kdf_params: Argon2Params::FAST_TEST_8MIB,
+                },
+                &mut rng,
+            )
+            .unwrap();
+        engine
+            .put_item(
+                None,
+                ItemKind::Note,
+                "PrimaryMustNeverOpen".to_owned(),
+                String::new(),
+                vec![],
+                "text/plain".to_owned(),
+                b"fenced after power loss mid-write of 2-page marker",
+            )
+            .unwrap();
+        engine.lock_and_zeroize();
+
+        let (p1_st, _) = engine
+            .unlock_with_passphrase_and_rng(b"654321", hw, &mut rng)
+            .unwrap();
+        assert!(p1_st.duress_pending);
+
+        let pending = engine.pending_duress.as_ref().unwrap();
+        marker_id = pending.marker_block_id;
+        let mut two_page_record = pending.record_for_recovery.clone();
+        // ~180 block IDs (~3.9 KiB Base64 + JSON framing > 4,054 B, <= 8,108 B) -> exact 2 pages (8,192 B).
+        for i in 0..180u32 {
+            let mut blk = [0u8; 16];
+            blk[..4].copy_from_slice(&i.to_le_bytes());
+            blk[15] = 0xCC;
+            two_page_record.decoy_live_blocks.push(blk);
+        }
+        write_duress_marker_block(
+            &store_dir,
+            &pending.vault_id,
+            &marker_id,
+            &pending.marker_key,
+            &two_page_record,
+            &mut rng,
+        )
+        .unwrap();
+        intact_two_page_bytes = fs::read(block_path(&store_dir, &marker_id)).unwrap();
+        assert_eq!(
+            intact_two_page_bytes.len(),
+            2 * PAGE_BYTES,
+            "fixture must produce an exact 2-page duress marker"
+        );
+    }
+
+    let marker_file = block_path(&store_dir, &marker_id);
+
+    // 1. Corrupt page 1 of the 2-page marker (leaving page 0 authentic under `duress.marker.hw.v2`).
+    let mut corrupted_page1 = intact_two_page_bytes.clone();
+    for b in &mut corrupted_page1[PAGE_BYTES..] {
+        *b ^= 0xA5;
+    }
+    fs::write(&marker_file, &corrupted_page1).unwrap();
+
+    // Cold boot via `init_storage_with_hw_and_rng` must immediately record a fail-closed fence.
+    let mut cold = StrongHoldEngine::new();
+    let (cold_st, _) = cold
+        .init_storage_with_hw_and_rng(tmp.clone(), hw, &mut rng)
+        .unwrap();
+    assert!(cold_st.duress_pending && !cold_st.unlocked && !cold_st.quick_drop_available);
+
+    assert!(matches!(
+        cold.unlock_with_passphrase_and_rng(b"primary-fenced-by-corrupt-marker", hw, &mut rng),
+        Err(CoreError::Unauthorized)
+    ));
+    let (prep_root, prep_hdr, prep_pending, prep_ticket) =
+        cold.prepare_passphrase_unlock_with_hw(&hw).unwrap();
+    assert!(prep_pending);
+    let unwrapped_primary = prep_hdr
+        .try_unlock_with_passphrase(&hw, b"primary-fenced-by-corrupt-marker")
+        .unwrap();
+    assert!(matches!(
+        cold.complete_passphrase_unlock(
+            &prep_root,
+            &prep_hdr.vault_instance_id(),
+            prep_pending,
+            prep_ticket,
+            &hw,
+            unwrapped_primary,
+        ),
+        Err(CoreError::Unauthorized)
+    ));
+    assert!(matches!(
+        cold.quick_drop_locked(
+            ItemKind::Note,
+            "BlockedDrop".to_owned(),
+            String::new(),
+            vec![],
+            "text/plain".to_owned(),
+            b"must fail closed",
+        ),
+        Err(CoreError::Unauthorized)
+    ));
+    assert!(matches!(
+        cold.quick_drop_stream_begin(
+            ItemKind::Document,
+            "BlockedStream.bin".to_owned(),
+            String::new(),
+            vec![],
+            "application/octet-stream".to_owned(),
+        ),
+        Err(CoreError::Unauthorized)
+    ));
+
+    // 2. Also verify mid-page tail truncation (`PAGE_BYTES + 512`) and page-boundary truncation (`PAGE_BYTES`),
+    //    as well as cold boot where `init_storage` runs without hw secrets before `unlock_with_passphrase`.
+    for truncated_len in [PAGE_BYTES + 512, PAGE_BYTES] {
+        fs::write(&marker_file, &intact_two_page_bytes[..truncated_len]).unwrap();
+
+        let mut cold_trunc = StrongHoldEngine::new();
+        cold_trunc.init_storage(tmp.clone()).unwrap();
+        assert!(matches!(
+            cold_trunc.unlock_with_passphrase_and_rng(
+                b"primary-fenced-by-corrupt-marker",
+                hw,
+                &mut rng
+            ),
+            Err(CoreError::Unauthorized)
+        ));
+        assert!(cold_trunc.status().unwrap().duress_pending);
+    }
+
+    // 3. Decoy passphrase unlock recovers cleanly: replaces & unlinks the corrupt marker, shreds Primary, and opens Decoy.
+    fs::write(&marker_file, &corrupted_page1).unwrap();
+    let mut recover_decoy = StrongHoldEngine::new();
+    let (fenced_st, _) = recover_decoy
+        .init_storage_with_hw_and_rng(tmp.clone(), hw, &mut rng)
+        .unwrap();
+    assert!(fenced_st.duress_pending);
+
+    let (d_p1, d_dir) = recover_decoy
+        .unlock_with_passphrase_and_rng(b"654321", hw, &mut rng)
+        .unwrap();
+    assert!(d_p1.duress_pending);
+    assert!(
+        !marker_file.exists(),
+        "corrupt marker replaced by fresh Phase-1 marker"
+    );
+    let d_done = recover_decoy
+        .confirm_duress_shred_with_rng(Some(&rotate_op_id(&d_dir)), &mut rng)
+        .unwrap();
+    assert!(d_done.unlocked && !d_done.duress_pending);
+    assert!(
+        recover_decoy
+            .list_items("PrimaryMustNeverOpen", None)
+            .unwrap()
+            .is_empty()
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn decoy_drop_survives_phase2_when_catalog_at_capacity_or_sweep_skipped() {
+    let tmp = neutral_temp_dir("decoy_drop_cap_or_abort");
+    let mut rng = DeterministicCsprng::from_seed([0xA8; 32]);
+    let hw0 = [0x51; 32];
+    let hw1 = [0x52; 32];
+    let hw = [Some(hw0), Some(hw1)];
+    let store_dir = tmp.join("store");
+    let block_set =
+        || -> BTreeSet<[u8; 16]> { list_block_ids(&store_dir).unwrap().into_iter().collect() };
+
+    let mut engine = StrongHoldEngine::new();
+    engine
+        .init_storage_with_hw_and_rng(tmp.clone(), hw, &mut rng)
+        .unwrap();
+    engine
+        .provision_vault_with_rng(
+            ProvisionRequest {
+                primary_passphrase: b"primary-before-cap-test",
+                duress_passphrase: Some(b"432109"),
+                arm_biometric_duress_trap: false,
+                seed_sample_decoy_items: true,
+                hw_secrets: [hw0, hw1],
+                bio_duress_hw_secret: None,
+                kdf_params: Argon2Params::FAST_TEST_8MIB,
+            },
+            &mut rng,
+        )
+        .unwrap();
+    engine.lock_and_zeroize();
+
+    // Complete initial duress so `manifest.bin` advertises Decoy's PQ Quick-Drop public key.
+    let (_, first_dir) = engine
+        .unlock_with_passphrase_and_rng(b"432109", hw, &mut rng)
+        .unwrap();
+    let first_st = engine
+        .confirm_duress_shred_with_rng(Some(&rotate_op_id(&first_dir)), &mut rng)
+        .unwrap();
+    assert!(first_st.unlocked && !first_st.duress_pending);
+    let seeded_items = first_st.item_count;
+    engine.lock_and_zeroize();
+
+    // Seal an InlineV1 drop and a 5 MiB (2-chunk) ChunkedV2 drop while locked post-duress.
+    let before_drops = block_set();
+    let inline_body = b"unadopted decoy inline note must survive phase-2 shred";
+    engine
+        .quick_drop_locked(
+            ItemKind::Note,
+            "SurvivingInlineDrop".to_owned(),
+            "s".repeat(65_536),
+            vec![],
+            "text/plain".to_owned(),
+            inline_body,
+        )
+        .unwrap();
+
+    let payload_5m: Vec<u8> = (0..(5 * 1024 * 1024))
+        .map(|i| ((i * 19 + 11) % 251) as u8)
+        .collect();
+    let expected_b3 = hex_encode_32(blake3::hash(&payload_5m).as_bytes());
+    let qsid = engine
+        .quick_drop_stream_begin(
+            ItemKind::Document,
+            "SurvivingStream5M.bin".to_owned(),
+            "s".repeat(65_536),
+            vec![],
+            "application/octet-stream".to_owned(),
+        )
+        .unwrap();
+    for part in payload_5m.chunks(2 * 1024 * 1024) {
+        engine.stream_write_chunk(&qsid, part).unwrap();
+    }
+    assert!(engine.stream_finish(&qsid).unwrap().is_none());
+
+    let drop_blocks: BTreeSet<[u8; 16]> = block_set().difference(&before_drops).copied().collect();
+    assert_eq!(
+        drop_blocks.len(),
+        4,
+        "2 envelopes + 2 ChunkedV2 payload chunks"
+    );
+
+    // Case 1: Phase-2 sweep skipped/aborted (`should_abort` returns `true`).
+    // Both Decoy Quick-Drops remain un-adopted, yet MUST survive `shred_complement_blocks`!
+    let (_, abort_dir) = engine
+        .unlock_with_passphrase_and_rng(b"432109", hw, &mut rng)
+        .unwrap();
+    let aborted_p2 = engine
+        .confirm_duress_shred_with_rng_and_abort(
+            Some(&rotate_op_id(&abort_dir)),
+            &|| true,
+            &mut rng,
+        )
+        .unwrap();
+    assert!(aborted_p2.unlocked && !aborted_p2.duress_pending);
+    assert_eq!(aborted_p2.item_count, seeded_items);
+    assert!(
+        drop_blocks.is_subset(&block_set()),
+        "un-adopted Decoy drops must survive Phase-2 complement shred when sweep aborts"
+    );
+
+    // Case 2: Fill Decoy's catalog to within < 48 KiB of the 32 MiB encoded catalog ceiling so
+    // `commit_prewritten_item` fails with `CatalogCapacityExceeded` during a normal Phase-2 sweep!
+    // (`8,192 * 4,054 = 33,210,368 B` max JSON; one ASCII filler subtitle leaves `< 48 KiB` headroom,
+    // while each pending drop carries a `64 KiB` subtitle!)
+    let filler = engine
+        .put_item(
+            None,
+            ItemKind::Note,
+            "NearCapacityFiller".to_owned(),
+            "f".repeat(33_160_000),
+            vec![],
+            "text/plain".to_owned(),
+            b"catalog filler",
+        )
+        .unwrap();
+    assert!(matches!(
+        engine.put_item(
+            None,
+            ItemKind::Note,
+            "OverflowProbe".to_owned(),
+            "p".repeat(65_536),
+            vec![],
+            "text/plain".to_owned(),
+            b"x",
+        ),
+        Err(CoreError::Store(
+            stronghold_store::StoreError::CatalogCapacityExceeded
+        ))
+    ));
+    engine.lock_and_zeroize();
+
+    // Run a normal (`should_abort = false`) Decoy unlock + Phase 2 while Decoy's catalog is at capacity.
+    let (_, cap_dir) = engine
+        .unlock_with_passphrase_and_rng(b"432109", hw, &mut rng)
+        .unwrap();
+    let cap_p2 = engine
+        .confirm_duress_shred_with_rng(Some(&rotate_op_id(&cap_dir)), &mut rng)
+        .unwrap();
+    assert!(cap_p2.unlocked && !cap_p2.duress_pending);
+    assert_eq!(
+        cap_p2.item_count,
+        seeded_items + 1,
+        "drops cannot be committed while catalog is at capacity"
+    );
+    assert!(
+        drop_blocks.is_subset(&block_set()),
+        "un-adopted Decoy drops must survive Phase-2 complement shred when catalog hits 32 MiB bound"
+    );
+
+    // Free catalog capacity by deleting the filler item, lock, and unlock Decoy once more:
+    // both preserved Decoy Quick-Drops now sweep into Decoy's catalog intact!
+    engine.delete_item(&filler.id).unwrap();
+    engine.lock_and_zeroize();
+
+    let (_, adopt_dir) = engine
+        .unlock_with_passphrase_and_rng(b"432109", hw, &mut rng)
+        .unwrap();
+    let adopt_p2 = engine
+        .confirm_duress_shred_with_rng(Some(&rotate_op_id(&adopt_dir)), &mut rng)
+        .unwrap();
+    assert!(adopt_p2.unlocked && !adopt_p2.duress_pending);
+    assert_eq!(adopt_p2.item_count, seeded_items + 2);
+
+    let inline_hits = engine.list_items("SurvivingInlineDrop", None).unwrap();
+    assert_eq!(inline_hits.len(), 1);
+    let (_, got_inline) = engine.get_item_payload(&inline_hits[0].id).unwrap();
+    assert_eq!(got_inline.as_slice(), inline_body);
+
+    let stream_hits = engine.list_items("SurvivingStream5M.bin", None).unwrap();
+    assert_eq!(stream_hits.len(), 1);
+    let plan = engine
+        .prepare_item_verification(&stream_hits[0].id)
+        .unwrap();
+    assert_eq!(
+        verify_prepared_item_blake3(&plan, || false).unwrap(),
+        expected_b3
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
