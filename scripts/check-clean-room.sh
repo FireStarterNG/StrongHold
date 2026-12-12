@@ -141,7 +141,7 @@ if git_dir="$(git rev-parse --git-dir 2>/dev/null)" && git rev-parse --verify HE
 
   find "$git_dir" \
     \( -path "$git_dir/objects" -o -path "$git_dir/hooks" \) -prune \
-    -o -type f ! -name 'index' ! -name '.verified-tree' ! -name '*.pack' ! -name '*.idx' -print0 \
+    -o -type f ! -name 'index' ! -name '.verified-tree' ! -name '.verified-fast-tree' ! -name '*.pack' ! -name '*.idx' -print0 \
     > "$scratch/meta_list"
 
   meta_files=()

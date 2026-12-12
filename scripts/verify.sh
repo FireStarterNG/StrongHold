@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # Unified verification gate for local development, `.githooks/pre-commit` (`--fast`), and CI.
 # Usage: scripts/verify.sh [--fast] [--force]
-# - `--fast`: skips artifact/Lean packaging steps; if `.git/.verified-tree` matches the composite key
-#   from a prior FULL run (`tree + dist/* + denylist + toolchains`, computed via a throwaway
-#   `GIT_OBJECT_DIRECTORY` so `0` loose objects enter `.git/objects`), still runs `check-clean-room.sh`.
-# - `--force`: runs all applicable checks unconditionally (bypassing `.git/.verified-tree`).
+# - `--fast`: skips artifact/Lean packaging steps; if `.git/.verified-tree` (full gate) or
+#   `.git/.verified-fast-tree` (prior passing `--fast` / `VERIFY_ALLOW_NOT_RUN` gate) matches the
+#   composite key (`tree + dist/* + denylist + toolchains`, computed via a throwaway
+#   `GIT_OBJECT_DIRECTORY` so `0` loose objects enter `.git/objects`) and `git diff --quiet` holds,
+#   still runs `check-clean-room.sh`.
+# - `--force`: runs all applicable checks unconditionally (bypassing both verification stamps).
 # - Full mode fails closed on missing Lean/APK/iOS-lib checks unless explicitly listed in
 #   `VERIFY_ALLOW_NOT_RUN` (comma-separated: `lean,apk,ios-lib`), writes `VERIFY_STATUS.md` from real
-#   exit codes, and stamps `.git/.verified-tree` only when `pre_key == post_key`.
+#   exit codes, and stamps `.git/.verified-tree` only when `pre_key == post_key`,
+#   `VERIFY_ALLOW_NOT_RUN` is empty, and `CLEAN_ROOM_ALLOW_NO_DENYLIST != 1`.
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
@@ -76,13 +79,18 @@ compute_verification_key() {
 }
 
 stamp_file=".git/.verified-tree"
+fast_stamp_file=".git/.verified-fast-tree"
 pre_key="$(compute_verification_key || true)"
-if [[ "$fast_mode" -eq 1 && "$force_mode" -eq 0 && -n "$pre_key" && -f "$stamp_file" ]]; then
-  recorded_key="$(cat "$stamp_file" 2>/dev/null || true)"
-  if [[ "$recorded_key" == "$pre_key" ]] && git diff --quiet; then
-    echo "verify.sh (--fast): composite key $pre_key already verified; running clean-room check only."
-    exec scripts/check-clean-room.sh
-  fi
+if [[ "$fast_mode" -eq 1 && "$force_mode" -eq 0 && -n "$pre_key" ]] && git diff --quiet; then
+  for candidate_stamp in "$stamp_file" "$fast_stamp_file"; do
+    if [[ -f "$candidate_stamp" ]]; then
+      recorded_key="$(cat "$candidate_stamp" 2>/dev/null || true)"
+      if [[ "$recorded_key" == "$pre_key" ]]; then
+        echo "verify.sh (--fast): composite key $pre_key matched $candidate_stamp; running clean-room check only."
+        exec scripts/check-clean-room.sh
+      fi
+    fi
+  done
 fi
 
 overall_status=0
@@ -171,13 +179,18 @@ fi
 
 if [[ "$overall_status" -eq 0 ]]; then
   post_key="$(compute_verification_key || true)"
-  if [[ "$fast_mode" -eq 0 && -z "${VERIFY_ALLOW_NOT_RUN:-}" && -n "$post_key" && "$post_key" == "$pre_key" && -d .git ]]; then
-    printf '%s\n' "$post_key" > "$stamp_file"
-  elif [[ "$fast_mode" -eq 0 ]]; then
-    rm -f "$stamp_file" 2>/dev/null || true
+  if [[ -n "$post_key" && "$post_key" == "$pre_key" && -d .git ]]; then
+    printf '%s\n' "$post_key" > "$fast_stamp_file"
+    if [[ "$fast_mode" -eq 0 && -z "${VERIFY_ALLOW_NOT_RUN:-}" && "${CLEAN_ROOM_ALLOW_NO_DENYLIST:-0}" != "1" ]]; then
+      printf '%s\n' "$post_key" > "$stamp_file"
+    elif [[ "$fast_mode" -eq 0 ]] || [[ -f "$stamp_file" && "$(cat "$stamp_file" 2>/dev/null || true)" != "$post_key" ]]; then
+      rm -f "$stamp_file" 2>/dev/null || true
+    fi
+  else
+    rm -f "$stamp_file" "$fast_stamp_file" 2>/dev/null || true
   fi
 else
-  rm -f "$stamp_file" 2>/dev/null || true
+  rm -f "$stamp_file" "$fast_stamp_file" 2>/dev/null || true
 fi
 
 exit "$overall_status"
