@@ -26,7 +26,15 @@ static WIPE_EPOCH: AtomicU64 = AtomicU64::new(0);
 static INJECT_PANIC_UNDER_LOCK: AtomicBool = AtomicBool::new(false);
 
 fn global_engine() -> &'static Mutex<StrongHoldEngine> {
-    ENGINE.get_or_init(|| Mutex::new(StrongHoldEngine::new()))
+    ENGINE.get_or_init(|| {
+        let _ = crate::key_arena::ensure_initialized();
+        Mutex::new(StrongHoldEngine::new())
+    })
+}
+
+/// Async-signal-safe monotonic increment of `WIPE_EPOCH` used by fatal-signal handlers.
+pub(crate) fn bump_wipe_epoch_signal_safe() {
+    WIPE_EPOCH.fetch_add(1, Ordering::SeqCst);
 }
 
 /// Returns the monotonic counter incremented on every [`zeroize_global_engine`] invocation.
@@ -128,12 +136,22 @@ enum CommandRequest {
         #[serde(default)]
         mime_type: String,
         payload_b64: String,
+        #[serde(default)]
+        source_delete_pending: bool,
     },
     GetItem {
         id: String,
     },
     DeleteItem {
         id: String,
+    },
+    DeleteItemIfUnchanged {
+        id: String,
+        expected_revision_tag: String,
+    },
+    SetSourceDeletePending {
+        id: String,
+        pending: bool,
     },
     ExportShvault {
         #[serde(default)]
@@ -159,6 +177,8 @@ enum CommandRequest {
         tags: Vec<String>,
         #[serde(default)]
         mime_type: String,
+        #[serde(default)]
+        source_delete_pending: bool,
     },
     QuickDropStreamBegin {
         kind: ItemKind,
@@ -214,6 +234,8 @@ struct CommandResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     blake3_hex: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    stream_blake3_hex: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     bytes_written: Option<u64>,
 }
 
@@ -235,6 +257,7 @@ impl CommandResponse {
             chunk_count: None,
             preview_b64: None,
             blake3_hex: None,
+            stream_blake3_hex: None,
             bytes_written: None,
         }
     }
@@ -255,6 +278,7 @@ impl CommandResponse {
             chunk_count: None,
             preview_b64: None,
             blake3_hex: None,
+            stream_blake3_hex: None,
             bytes_written: None,
         }
     }
@@ -327,10 +351,13 @@ fn decode_key32(b64_str: &str) -> Result<Zeroizing<[u8; 32]>, CoreError> {
     Ok(Zeroizing::new(arr))
 }
 
-/// Immediately increments `WIPE_EPOCH` and zeroizes unlocked session RAM on USB attach,
-/// screen-off, backgrounding, or manual lock, recovering cleanly even if the mutex was poisoned.
+/// Immediately increments `WIPE_EPOCH`, wipes all `16,384` `KeyArena` bytes and streaming JNI
+/// `BLAKE3` handles, and zeroizes unlocked session RAM on USB attach, screen-off, backgrounding,
+/// or manual lock, recovering cleanly even if the mutex was poisoned.
 pub fn zeroize_global_engine() {
     WIPE_EPOCH.fetch_add(1, Ordering::SeqCst);
+    crate::key_arena::wipe_all_key_arena_slots();
+    crate::jni_bridge::clear_all_blake3_handles();
     let mut guard = match global_engine().lock() {
         Ok(g) => g,
         Err(poisoned) => {
@@ -710,6 +737,10 @@ fn execute_command(
         CommandRequest::Status => Ok(CommandResponse::ok_status(engine.status()?)),
         CommandRequest::Lock => {
             WIPE_EPOCH.fetch_add(1, Ordering::SeqCst);
+            if expected_epoch.is_some() {
+                crate::key_arena::wipe_all_key_arena_slots();
+                crate::jni_bridge::clear_all_blake3_handles();
+            }
             engine.lock_and_zeroize();
             Ok(CommandResponse::ok_status(engine.status()?))
         }
@@ -939,6 +970,7 @@ fn execute_command(
             tags,
             mime_type,
             mut payload_b64,
+            source_delete_pending,
         } => {
             let decoded = Zeroizing::new(b64_decode(&payload_b64)?);
             payload_b64.zeroize();
@@ -947,8 +979,16 @@ fn execute_command(
             } else {
                 mime_type
             };
-            let item =
-                engine.put_item(id.as_deref(), kind, title, subtitle, tags, mime, &decoded)?;
+            let item = engine.put_item_with_options(
+                id.as_deref(),
+                kind,
+                title,
+                subtitle,
+                tags,
+                mime,
+                &decoded,
+                source_delete_pending,
+            )?;
             let mut resp = CommandResponse::ok_status(engine.status()?);
             resp.item = Some(item);
             Ok(resp)
@@ -963,6 +1003,29 @@ fn execute_command(
         CommandRequest::DeleteItem { id } => {
             engine.delete_item(&id)?;
             Ok(CommandResponse::ok_status(engine.status()?))
+        }
+        CommandRequest::DeleteItemIfUnchanged {
+            mut id,
+            mut expected_revision_tag,
+        } => {
+            let res = engine.delete_item_if_unchanged(&id, &expected_revision_tag);
+            id.zeroize();
+            expected_revision_tag.zeroize();
+            match res {
+                Ok(()) => Ok(CommandResponse::ok_status(engine.status()?)),
+                Err(CoreError::InvalidInput(
+                    code @ ("item_revision_changed" | "item_not_found"),
+                )) => Ok(CommandResponse::err(code)),
+                Err(err) => Err(err),
+            }
+        }
+        CommandRequest::SetSourceDeletePending { mut id, pending } => {
+            let res = engine.set_source_delete_pending(&id, pending);
+            id.zeroize();
+            let item = res?;
+            let mut resp = CommandResponse::ok_status(engine.status()?);
+            resp.item = Some(item);
+            Ok(resp)
         }
         CommandRequest::ExportShvault {
             single_item_id,
@@ -1011,13 +1074,22 @@ fn execute_command(
             subtitle,
             tags,
             mime_type,
+            source_delete_pending,
         } => {
             let mime = if mime_type.is_empty() {
                 default_mime_for(kind).to_owned()
             } else {
                 mime_type
             };
-            let sid = engine.stream_put_begin(id.as_deref(), kind, title, subtitle, tags, mime)?;
+            let sid = engine.stream_put_begin_with_options(
+                id.as_deref(),
+                kind,
+                title,
+                subtitle,
+                tags,
+                mime,
+                source_delete_pending,
+            )?;
             let mut resp = CommandResponse::ok_status(engine.status()?);
             resp.stream_id = Some(sid);
             Ok(resp)
@@ -1044,14 +1116,15 @@ fn execute_command(
                 stream_id.zeroize();
                 return Ok(CommandResponse::err("zeroized_during_stream"));
             }
-            let res = engine.stream_finish(&stream_id);
+            let res = engine.stream_finish_with_digest(&stream_id);
             stream_id.zeroize();
-            let item_opt = res?;
+            let (item_opt, stream_b3) = res?;
             if !epoch_matches(expected_epoch) {
                 return Ok(CommandResponse::err("zeroized_during_stream"));
             }
             let mut resp = CommandResponse::ok_status(engine.status()?);
             resp.item = item_opt;
+            resp.stream_blake3_hex = Some(stream_b3);
             Ok(resp)
         }
         CommandRequest::StreamAbort { mut stream_id } => {

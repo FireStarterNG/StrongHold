@@ -34,8 +34,8 @@ android {
         applicationId = "org.stronghold.vault"
         minSdk = 34
         targetSdk = 36
-        versionCode = 5
-        versionName = "0.2.3"
+        versionCode = 6
+        versionName = "0.2.4"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
@@ -206,4 +206,15 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.6")
     implementation("androidx.biometric:biometric:1.1.0")
+
+    val bundledJunit = gradle.gradleHomeDir?.resolve("lib")?.let { gradleLib ->
+        fileTree(gradleLib) {
+            include("junit-*.jar", "hamcrest-core-*.jar")
+        }
+    }
+    if (bundledJunit != null && !bundledJunit.isEmpty) {
+        testImplementation(bundledJunit)
+    } else {
+        testImplementation("junit:junit:4.13.2")
+    }
 }

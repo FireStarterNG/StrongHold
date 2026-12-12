@@ -6,6 +6,7 @@ pub mod base64;
 #[cfg(test)]
 mod duress_regressions;
 pub mod exif;
+pub mod key_arena;
 pub mod shvault;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,9 +36,16 @@ use stronghold_store::{
 
 pub use base64::{b64_decode, b64_encode};
 pub use exif::strip_image_metadata_in_ram;
+pub use key_arena::{
+    ArenaProtectedKey32, AtomicFallbackKeyArena, KEY_ARENA_BYTES, KEY_ARENA_SLOT_BYTES,
+    KEY_ARENA_SLOTS, KeyArenaProvider, active_key_arena, register_key_arena_provider,
+    wipe_active_key_arena,
+};
 pub use shvault::{
     ExportedItemRecord, ShVaultArchive, create_shvault_archive, open_shvault_archive,
 };
+
+use subtle::ConstantTimeEq as _;
 
 const MANIFEST_FILENAME: &str = "manifest.bin";
 const LEGACY_DURESS_PENDING_FILENAME: &str = "duress.pending";
@@ -155,8 +163,24 @@ mod b64_block_ids {
     }
 }
 
-/// Disguised hardware-keyed `4096 B` `.blk` crash-recovery record (`version = 2`) persisted to
-/// `store/<random_32_hex>.blk` in Phase 1 (indistinguishable from `4096 B` chaff blocks offline).
+const DURESS_MARKER_V2: u8 = 2;
+const DURESS_MARKER_V3: u8 = 3;
+
+/// Self-authenticating `1`-page (`4096 B`) header at page `0` (`[0..4096]`) of a `v3` pending duress
+/// marker `.blk`, sealed under `derive_subkey(marker_key, vault_id, "duress.marker.hdr.v3")` so cold
+/// boot probes page `0` in `O(1)` across the full `4 MiB` marker range and fails closed on any tail truncation.
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+struct DuressMarkerHeaderV3 {
+    version: u8,
+    op_id: [u8; 16],
+    primary_slot_index: u8,
+    primary_alias_index: u8,
+    decoy_index_block_id: [u8; 16],
+    body_pages: u32,
+}
+
+/// Disguised hardware-keyed `4096 B`-paged `.blk` crash-recovery record (`version = 3` body, or legacy
+/// `version = 2`) persisted to `store/<random_32_hex>.blk` in Phase 1 (indistinguishable from chaff offline).
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 struct DuressPendingRecord {
     version: u8,
@@ -203,7 +227,8 @@ enum DuressMarkerReadOutcome {
 struct PendingDuressState {
     op_id: [u8; 16],
     marker_block_id: [u8; 16],
-    marker_key: Key32,
+    marker_key: ArenaProtectedKey32,
+    decoy_vmk: ArenaProtectedKey32,
     primary_slot_to_shred: usize,
     primary_alias_to_rotate: u8,
     vault_id: [u8; 32],
@@ -223,7 +248,7 @@ struct UnlockedSession {
     hw_alias_index: u8,
     vault_id: [u8; 32],
     index_block_id: [u8; 16],
-    vmk: Key32,
+    vmk: ArenaProtectedKey32,
     catalog: VaultCatalog,
     pq_kem: PqKemKeypair,
     pq_sig: PqSigningKeypair,
@@ -238,6 +263,7 @@ enum UploadStreamMode {
         existing_id: Option<[u8; 16]>,
         #[zeroize(skip)]
         owner_session_id: u64,
+        source_delete_pending: bool,
     },
     LockedQuickDrop {
         #[zeroize(skip)]
@@ -259,12 +285,14 @@ struct ActiveUploadStream {
     tags: Vec<String>,
     mime_type: String,
     created_at_unix: u64,
-    raw_dek: [u8; 32],
+    dek: ArenaProtectedKey32,
     written_blocks: Vec<[u8; 16]>,
     total_bytes: u64,
     pending_buf: Vec<u8>,
     photo_buf: Vec<u8>,
     search_prefix: Vec<u8>,
+    #[zeroize(skip)]
+    stream_hasher: blake3::Hasher,
 }
 
 /// Out-of-lock streaming integrity verification plan (`ZeroizeOnDrop`), allowing `2 GiB` (`512`-chunk)
@@ -328,6 +356,7 @@ pub fn verify_prepared_item_blake3(
 fn extract_and_zeroize_stream(mut stream: ActiveUploadStream) -> (PathBuf, Vec<[u8; 16]>) {
     let store_dir = std::mem::take(&mut stream.store_dir);
     let written_blocks = std::mem::take(&mut stream.written_blocks);
+    stream.stream_hasher.reset();
     stream.zeroize();
     drop(stream);
     (store_dir, written_blocks)
@@ -855,6 +884,7 @@ impl StrongHoldEngine {
         write_chaff_blocks(&store_dir, 2, rng)?;
         write_synced(&mpath, hdr.as_bytes())?;
 
+        let protected_primary_vmk = ArenaProtectedKey32::from_key32(&primary_vmk)?;
         let _ = self.bump_unlock_ticket();
         self.session = Some(UnlockedSession {
             session_id: next_session_id(),
@@ -862,7 +892,7 @@ impl StrongHoldEngine {
             hw_alias_index: primary_hw_idx,
             vault_id: vid,
             index_block_id: primary_idx_blk,
-            vmk: primary_vmk,
+            vmk: protected_primary_vmk,
             catalog: primary_catalog,
             pq_kem: primary_kem,
             pq_sig: primary_sig,
@@ -1229,13 +1259,14 @@ impl StrongHoldEngine {
                     rng,
                 );
 
+                let protected_vmk = ArenaProtectedKey32::from_key32(&vmk)?;
                 self.session = Some(UnlockedSession {
                     session_id: next_session_id(),
                     role: CompartmentRole::Primary,
                     hw_alias_index: payload.hw_alias_index,
                     vault_id: vid,
                     index_block_id: payload.index_block_id,
-                    vmk,
+                    vmk: protected_vmk,
                     catalog,
                     pq_kem,
                     pq_sig,
@@ -1246,16 +1277,32 @@ impl StrongHoldEngine {
             }
             CompartmentRole::Decoy => {
                 // TWO-PHASE SILICON-FIRST DURESS PROTOCOL — PHASE 1:
-                // 1. Load Decoy catalog FAIL-CLOSED (falling back to empty VaultCatalog::new() if
-                //    Decoy's index block was corrupted/deleted so Duress NEVER aborts under coercion)
-                //    WITHOUT opening UnlockedSession and WITHOUT shredding manifest.bin / .blk yet!
+                // 1. On a FIRST duress (`!is_already_post_duress`), load Decoy catalog with never-abort
+                //    `VaultCatalog::new()` fallback so coercion duress NEVER fails; on an ALREADY-POST-DURESS
+                //    vault (`manifest.bin` already holds Decoy's Quick-Drop public key), fail closed on
+                //    `StoreError::Io` or `StoreError::CatalogCapacityExceeded` so Decoy's catalog is never
+                //    silently overwritten by a transient I/O or capacity fault.
+                let mut payload = payload;
                 let vmk = Key32::from_bytes(payload.vmk);
-                let decoy_catalog =
-                    VaultCatalog::load_from_disk(&store_dir, &vid, &payload.index_block_id, &vmk)
-                        .unwrap_or_else(|_| VaultCatalog::new());
-                let decoy_catalog_blocks = decoy_catalog.live_block_set(payload.index_block_id);
-
                 let decoy_pq_kem = PqKemKeypair::from_seed(&payload.pq_kem_seed);
+                let is_already_post_duress = hdr
+                    .quick_drop_public_key()
+                    .is_ok_and(|pk| &pk == decoy_pq_kem.public_key());
+                let decoy_catalog = match VaultCatalog::load_from_disk(
+                    &store_dir,
+                    &vid,
+                    &payload.index_block_id,
+                    &vmk,
+                ) {
+                    Ok(cat) => cat,
+                    Err(err @ (StoreError::Io | StoreError::CatalogCapacityExceeded))
+                        if is_already_post_duress =>
+                    {
+                        return Err(CoreError::Store(err));
+                    }
+                    Err(_) => VaultCatalog::new(),
+                };
+                let decoy_catalog_blocks = decoy_catalog.live_block_set(payload.index_block_id);
                 let decoy_qdrop_pk_bytes = decoy_pq_kem.public_key().to_bytes()?.to_vec();
 
                 // On a post-duress vault the manifest already advertises Decoy's Quick-Drop key, so
@@ -1264,10 +1311,7 @@ impl StrongHoldEngine {
                 // (process death or `lock_and_zeroize` before Phase 2) lets the recovery path shred
                 // drops the user has never seen. Skipped on a first duress, where the manifest still
                 // carries Primary's key and no block can be addressed to Decoy.
-                let pending_drop_blocks = if hdr
-                    .quick_drop_public_key()
-                    .is_ok_and(|pk| &pk == decoy_pq_kem.public_key())
-                {
+                let pending_drop_blocks = if is_already_post_duress {
                     pending_quick_drop_block_ids(
                         &store_dir,
                         &vid,
@@ -1294,7 +1338,7 @@ impl StrongHoldEngine {
                 }
 
                 // If replacing an earlier cold-boot recovery marker, unlink the previous marker after
-                // writing the fresh hardware-keyed 4096 B `<random_32_hex>.blk` marker.
+                // writing the fresh hardware-keyed `<random_32_hex>.blk` marker.
                 let previous_marker = self.pending_duress_recovery.take().map(|mut r| {
                     let id = r.marker_block_id;
                     r.zeroize();
@@ -1318,7 +1362,7 @@ impl StrongHoldEngine {
                 )?;
 
                 let mut marker = DuressPendingRecord {
-                    version: 2,
+                    version: DURESS_MARKER_V3,
                     op_id,
                     primary_slot_index: primary_slot_u8,
                     primary_alias_index: primary_alias_to_rotate,
@@ -1360,11 +1404,16 @@ impl StrongHoldEngine {
                     let _ = shred_and_unlink(&block_path(&store_dir, &corrupt_id), rng);
                 }
 
+                let protected_marker_key = ArenaProtectedKey32::from_key32(&marker_key)?;
+                let protected_decoy_vmk = ArenaProtectedKey32::from_key32(&vmk)?;
+                payload.vmk.zeroize();
+
                 let op_id_hex = hex_encode_16(&op_id);
                 self.pending_duress = Some(PendingDuressState {
                     op_id,
                     marker_block_id,
-                    marker_key,
+                    marker_key: protected_marker_key,
+                    decoy_vmk: protected_decoy_vmk,
                     primary_slot_to_shred,
                     primary_alias_to_rotate,
                     vault_id: vid,
@@ -1470,12 +1519,17 @@ impl StrongHoldEngine {
             let raw = fs::read(&mpath).map_err(|_| StoreError::Io)?;
             let mut hdr = ManifestHeader::from_bytes(&raw)?;
 
-            let vmk = Key32::from_bytes(pending.payload.vmk);
+            let vmk = pending.decoy_vmk.unmask_or_err()?;
             let pq_kem = PqKemKeypair::from_seed(&pending.payload.pq_kem_seed);
             let pq_sig = PqSigningKeypair::from_seed(&pending.payload.pq_sig_seed);
+            let is_already_post_duress = hdr
+                .quick_drop_public_key()
+                .is_ok_and(|pk| &pk == pq_kem.public_key());
 
-            // Fail-closed Decoy catalog load: if Decoy's index block was corrupted or deleted,
-            // synthesize and persist a fresh empty Decoy catalog so Duress NEVER aborts!
+            // On a first duress (`!is_already_post_duress`), synthesize and persist a fresh empty
+            // Decoy catalog if Decoy's index block was damaged so coercion duress NEVER aborts.
+            // On an already-post-duress vault, propagate `StoreError::Io` and
+            // `StoreError::CatalogCapacityExceeded` without overwriting Decoy's catalog!
             let (mut catalog, need_repair_save) = match VaultCatalog::load_from_disk(
                 &store_dir,
                 &pending.vault_id,
@@ -1483,6 +1537,11 @@ impl StrongHoldEngine {
                 &vmk,
             ) {
                 Ok(cat) => (cat, false),
+                Err(err @ (StoreError::Io | StoreError::CatalogCapacityExceeded))
+                    if is_already_post_duress =>
+                {
+                    return Err(CoreError::Store(err));
+                }
                 Err(_) => (VaultCatalog::new(), true),
             };
             if need_repair_save {
@@ -1535,6 +1594,7 @@ impl StrongHoldEngine {
             let index_block_id = pending.payload.index_block_id;
             let kdf_params = pending.kdf_params;
 
+            let session_vmk = ArenaProtectedKey32::from_key32(&vmk)?;
             if let Some(mut taken) = self.pending_duress.take() {
                 taken.zeroize();
             }
@@ -1550,7 +1610,7 @@ impl StrongHoldEngine {
                 hw_alias_index,
                 vault_id,
                 index_block_id,
-                vmk,
+                vmk: session_vmk,
                 catalog,
                 pq_kem,
                 pq_sig,
@@ -1668,8 +1728,38 @@ impl StrongHoldEngine {
         mime_type: String,
         raw_payload: &[u8],
     ) -> Result<ItemSummary, CoreError> {
+        self.put_item_with_options(
+            existing_id_hex,
+            kind,
+            title,
+            subtitle,
+            tags,
+            mime_type,
+            raw_payload,
+            false,
+        )
+    }
+
+    /// Creates or updates a vault item in the active unlocked compartment with explicit
+    /// `source_delete_pending` state.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if locked, ID is malformed, or encryption/I/O fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_item_with_options(
+        &mut self,
+        existing_id_hex: Option<&str>,
+        kind: ItemKind,
+        title: String,
+        subtitle: String,
+        tags: Vec<String>,
+        mime_type: String,
+        raw_payload: &[u8],
+        source_delete_pending: bool,
+    ) -> Result<ItemSummary, CoreError> {
         let store_dir = self.store_dir()?;
         let sess = self.session.as_mut().ok_or(CoreError::VaultLocked)?;
+        let vmk = sess.vmk.unmask_or_err()?;
         let existing_id = match existing_id_hex {
             Some(s) if !s.is_empty() => {
                 Some(hex_decode_16(s).ok_or(CoreError::InvalidInput("item_id_hex"))?)
@@ -1684,11 +1774,11 @@ impl StrongHoldEngine {
         });
 
         let mut rng = OsCsprng;
-        let summary = sess.catalog.put_item(
+        let summary = sess.catalog.put_item_with_source_delete_pending(
             &store_dir,
             &sess.vault_id,
             &sess.index_block_id,
-            &sess.vmk,
+            &vmk,
             existing_id,
             kind,
             title,
@@ -1696,10 +1786,37 @@ impl StrongHoldEngine {
             tags,
             mime_type,
             &cleaned,
+            source_delete_pending,
             unix_now(),
             &mut rng,
         )?;
         Ok(summary)
+    }
+
+    /// Updates `source_delete_pending` on an existing item in the active unlocked compartment.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if locked, `item_id_hex` is malformed, item is missing, or save fails.
+    pub fn set_source_delete_pending(
+        &mut self,
+        item_id_hex: &str,
+        pending: bool,
+    ) -> Result<ItemSummary, CoreError> {
+        let store_dir = self.store_dir()?;
+        let sess = self.session.as_mut().ok_or(CoreError::VaultLocked)?;
+        let vmk = sess.vmk.unmask_or_err()?;
+        let id = hex_decode_16(item_id_hex).ok_or(CoreError::InvalidInput("item_id_hex"))?;
+        let mut rng = OsCsprng;
+        Ok(sess.catalog.set_source_delete_pending(
+            &store_dir,
+            &sess.vault_id,
+            &sess.index_block_id,
+            &vmk,
+            &id,
+            pending,
+            unix_now(),
+            &mut rng,
+        )?)
     }
 
     /// Reads and decrypts an item's payload strictly into RAM (`Zeroizing<Vec<u8>>`).
@@ -1712,10 +1829,11 @@ impl StrongHoldEngine {
     ) -> Result<(ItemSummary, Zeroizing<Vec<u8>>), CoreError> {
         let store_dir = self.store_dir()?;
         let sess = self.session.as_ref().ok_or(CoreError::VaultLocked)?;
+        let vmk = sess.vmk.unmask_or_err()?;
         let id = hex_decode_16(item_id_hex).ok_or(CoreError::InvalidInput("item_id_hex"))?;
         Ok(sess
             .catalog
-            .read_item_payload(&store_dir, &sess.vault_id, &sess.vmk, &id)?)
+            .read_item_payload(&store_dir, &sess.vault_id, &vmk, &id)?)
     }
 
     /// Cryptographically shreds and deletes an item from the active compartment.
@@ -1725,13 +1843,52 @@ impl StrongHoldEngine {
     pub fn delete_item(&mut self, item_id_hex: &str) -> Result<(), CoreError> {
         let store_dir = self.store_dir()?;
         let sess = self.session.as_mut().ok_or(CoreError::VaultLocked)?;
+        let vmk = sess.vmk.unmask_or_err()?;
         let id = hex_decode_16(item_id_hex).ok_or(CoreError::InvalidInput("item_id_hex"))?;
         let mut rng = OsCsprng;
         sess.catalog.delete_item(
             &store_dir,
             &sess.vault_id,
             &sess.index_block_id,
-            &sess.vmk,
+            &vmk,
+            &id,
+            &mut rng,
+        )?;
+        Ok(())
+    }
+
+    /// Atomically deletes and shreds `item_id_hex` ONLY if its deterministic `revision_tag` still
+    /// matches `expected_revision_tag`, protecting Move Out against concurrent modifications.
+    ///
+    /// # Errors
+    /// Returns `CoreError::InvalidInput("item_not_found")` if absent or
+    /// `CoreError::InvalidInput("item_revision_changed")` if `revision_tag` changed.
+    pub fn delete_item_if_unchanged(
+        &mut self,
+        item_id_hex: &str,
+        expected_revision_tag: &str,
+    ) -> Result<(), CoreError> {
+        let store_dir = self.store_dir()?;
+        let sess = self.session.as_mut().ok_or(CoreError::VaultLocked)?;
+        let vmk = sess.vmk.unmask_or_err()?;
+        let id = hex_decode_16(item_id_hex).ok_or(CoreError::InvalidInput("item_id_hex"))?;
+        let Some(actual_tag) = sess.catalog.item_revision_tag(&id) else {
+            return Err(CoreError::InvalidInput("item_not_found"));
+        };
+        let tags_match = bool::from(
+            actual_tag
+                .as_bytes()
+                .ct_eq(expected_revision_tag.as_bytes()),
+        );
+        if !tags_match {
+            return Err(CoreError::InvalidInput("item_revision_changed"));
+        }
+        let mut rng = OsCsprng;
+        sess.catalog.delete_item(
+            &store_dir,
+            &sess.vault_id,
+            &sess.index_block_id,
+            &vmk,
             &id,
             &mut rng,
         )?;
@@ -1752,8 +1909,35 @@ impl StrongHoldEngine {
         tags: Vec<String>,
         mime_type: String,
     ) -> Result<String, CoreError> {
+        self.stream_put_begin_with_options(
+            existing_id_hex,
+            kind,
+            title,
+            subtitle,
+            tags,
+            mime_type,
+            false,
+        )
+    }
+
+    /// Variant of [`Self::stream_put_begin`] recording `source_delete_pending` on commit.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if locked, `>= 4` streams are active, or `existing_id_hex` is malformed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_put_begin_with_options(
+        &mut self,
+        existing_id_hex: Option<&str>,
+        kind: ItemKind,
+        title: String,
+        subtitle: String,
+        tags: Vec<String>,
+        mime_type: String,
+        source_delete_pending: bool,
+    ) -> Result<String, CoreError> {
         let store_dir = self.store_dir()?;
         let sess = self.session.as_ref().ok_or(CoreError::VaultLocked)?;
+        let _ = sess.vmk.unmask_or_err()?;
         if self.active_streams.len() >= MAX_CONCURRENT_STREAMS {
             return Err(CoreError::InvalidInput("too_many_active_streams"));
         }
@@ -1765,11 +1949,12 @@ impl StrongHoldEngine {
         };
 
         let mut rng = OsCsprng;
-        let mut raw_dek = [0u8; 32];
-        rng.fill_bytes(&mut raw_dek)?;
-        if raw_dek == [0u8; 32] {
+        let mut raw_dek = Zeroizing::new([0u8; 32]);
+        rng.fill_bytes(&mut *raw_dek)?;
+        if *raw_dek == [0u8; 32] {
             raw_dek[0] = 0x7F;
         }
+        let protected_dek = ArenaProtectedKey32::new(*raw_dek)?;
         let mut stream_id = [0u8; 16];
         rng.fill_bytes(&mut stream_id)?;
         while self.active_streams.contains_key(&stream_id) {
@@ -1785,6 +1970,7 @@ impl StrongHoldEngine {
                 mode: UploadStreamMode::UnlockedVault {
                     existing_id,
                     owner_session_id,
+                    source_delete_pending,
                 },
                 store_dir,
                 vault_id,
@@ -1794,12 +1980,13 @@ impl StrongHoldEngine {
                 tags,
                 mime_type,
                 created_at_unix: unix_now(),
-                raw_dek,
+                dek: protected_dek,
                 written_blocks: Vec::new(),
                 total_bytes: 0,
                 pending_buf: Vec::new(),
                 photo_buf: Vec::new(),
                 search_prefix: Vec::new(),
+                stream_hasher: blake3::Hasher::new(),
             },
         );
         Ok(hex_encode_16(&stream_id))
@@ -1836,11 +2023,12 @@ impl StrongHoldEngine {
         let vault_id = hdr.vault_instance_id();
         let recipient_pk = hdr.quick_drop_public_key()?;
 
-        let mut raw_dek = [0u8; 32];
-        rng.fill_bytes(&mut raw_dek)?;
-        if raw_dek == [0u8; 32] {
+        let mut raw_dek = Zeroizing::new([0u8; 32]);
+        rng.fill_bytes(&mut *raw_dek)?;
+        if *raw_dek == [0u8; 32] {
             raw_dek[0] = 0x7F;
         }
+        let protected_dek = ArenaProtectedKey32::new(*raw_dek)?;
         let mut stream_id = [0u8; 16];
         rng.fill_bytes(&mut stream_id)?;
         while self.active_streams.contains_key(&stream_id) {
@@ -1860,12 +2048,13 @@ impl StrongHoldEngine {
                 tags,
                 mime_type,
                 created_at_unix: unix_now(),
-                raw_dek,
+                dek: protected_dek,
                 written_blocks: Vec::new(),
                 total_bytes: 0,
                 pending_buf: Vec::new(),
                 photo_buf: Vec::new(),
                 search_prefix: Vec::new(),
+                stream_hasher: blake3::Hasher::new(),
             },
         );
         Ok(hex_encode_16(&stream_id))
@@ -1905,6 +2094,11 @@ impl StrongHoldEngine {
             }
         }
 
+        let Ok(dek) = stream.dek.unmask_or_err() else {
+            abort_and_shred_stream(stream);
+            return Err(CoreError::VaultLocked);
+        };
+
         let Some(new_total) = stream.total_bytes.checked_add(data.len() as u64) else {
             abort_and_shred_stream(stream);
             return Err(CoreError::Store(StoreError::PayloadTooLarge));
@@ -1934,8 +2128,8 @@ impl StrongHoldEngine {
             stream.search_prefix.extend_from_slice(&data[..take]);
         }
 
+        stream.stream_hasher.update(data);
         stream.pending_buf.extend_from_slice(data);
-        let dek = Key32::from_bytes(stream.raw_dek);
         let mut rng = OsCsprng;
 
         while stream.pending_buf.len() >= STREAM_CHUNK_PLAIN_MAX {
@@ -1973,6 +2167,20 @@ impl StrongHoldEngine {
     /// # Errors
     /// Returns [`CoreError`] (shredding all uncommitted `.blk` chunks on failure).
     pub fn stream_finish(&mut self, stream_id_hex: &str) -> Result<Option<ItemSummary>, CoreError> {
+        self.stream_finish_with_digest(stream_id_hex)
+            .map(|(item, _)| item)
+    }
+
+    /// Variant of [`Self::stream_finish`] also returning the 64-character lowercase hex `BLAKE3-256`
+    /// digest computed across all plaintext bytes committed to the stream (post-EXIF-strip for photos).
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] (shredding all uncommitted `.blk` chunks on failure).
+    #[allow(clippy::too_many_lines)]
+    pub fn stream_finish_with_digest(
+        &mut self,
+        stream_id_hex: &str,
+    ) -> Result<(Option<ItemSummary>, String), CoreError> {
         let sid = hex_decode_16(stream_id_hex).ok_or(CoreError::InvalidInput("stream_id_hex"))?;
         let mut stream = self
             .active_streams
@@ -1993,13 +2201,17 @@ impl StrongHoldEngine {
             }
         }
 
-        let dek = Key32::from_bytes(stream.raw_dek);
+        let Ok(dek) = stream.dek.unmask_or_err() else {
+            abort_and_shred_stream(stream);
+            return Err(CoreError::VaultLocked);
+        };
         let mut rng = OsCsprng;
 
         let (final_size, search_body) = if stream.kind == ItemKind::Photo {
             let stripped = Zeroizing::new(strip_image_metadata_in_ram(&stream.photo_buf));
             stream.photo_buf.zeroize();
             stream.photo_buf.clear();
+            stream.stream_hasher.update(&stripped);
             let sz = stripped.len() as u64;
             let slices: Vec<&[u8]> = if stripped.is_empty() {
                 vec![&[][..]]
@@ -2052,10 +2264,15 @@ impl StrongHoldEngine {
             (stream.total_bytes, sb)
         };
 
+        let stream_digest = stream.stream_hasher.finalize();
+        let stream_blake3_hex = hex_encode_32(stream_digest.as_bytes());
+        stream.stream_hasher.reset();
+
         match &stream.mode {
             UploadStreamMode::UnlockedVault {
                 existing_id,
                 owner_session_id,
+                source_delete_pending,
             } => {
                 let Some(sess) = self.session.as_mut() else {
                     abort_and_shred_stream(stream);
@@ -2065,27 +2282,34 @@ impl StrongHoldEngine {
                     abort_and_shred_stream(stream);
                     return Err(CoreError::VaultLocked);
                 }
-                match sess.catalog.commit_prewritten_item(
-                    &stream.store_dir,
-                    &sess.vault_id,
-                    &sess.index_block_id,
-                    &sess.vmk,
-                    *existing_id,
-                    stream.kind,
-                    stream.title.clone(),
-                    stream.subtitle.clone(),
-                    stream.tags.clone(),
-                    stream.mime_type.clone(),
-                    &dek,
-                    stream.written_blocks.clone(),
-                    final_size,
-                    search_body,
-                    stream.created_at_unix,
-                    &mut rng,
-                ) {
+                let Ok(vmk) = sess.vmk.unmask_or_err() else {
+                    abort_and_shred_stream(stream);
+                    return Err(CoreError::VaultLocked);
+                };
+                match sess
+                    .catalog
+                    .commit_prewritten_item_with_source_delete_pending(
+                        &stream.store_dir,
+                        &sess.vault_id,
+                        &sess.index_block_id,
+                        &vmk,
+                        *existing_id,
+                        stream.kind,
+                        stream.title.clone(),
+                        stream.subtitle.clone(),
+                        stream.tags.clone(),
+                        stream.mime_type.clone(),
+                        &dek,
+                        stream.written_blocks.clone(),
+                        final_size,
+                        search_body,
+                        *source_delete_pending,
+                        stream.created_at_unix,
+                        &mut rng,
+                    ) {
                     Ok(summary) => {
                         stream.zeroize();
-                        Ok(Some(summary))
+                        Ok((Some(summary), stream_blake3_hex))
                     }
                     Err(err) => {
                         abort_and_shred_stream(stream);
@@ -2107,7 +2331,7 @@ impl StrongHoldEngine {
                     mime_type: stream.mime_type.clone(),
                     created_at_unix: stream.created_at_unix,
                     size_bytes: final_size,
-                    raw_dek: stream.raw_dek,
+                    raw_dek: *dek.as_bytes(),
                     chunk_blocks: stream.written_blocks.clone(),
                     search_body,
                 };
@@ -2120,7 +2344,7 @@ impl StrongHoldEngine {
                 ) {
                     Ok(_) => {
                         stream.zeroize();
-                        Ok(None)
+                        Ok((None, stream_blake3_hex))
                     }
                     Err(err) => {
                         abort_and_shred_stream(stream);
@@ -2155,14 +2379,15 @@ impl StrongHoldEngine {
     ) -> Result<(ItemSummary, usize, Zeroizing<Vec<u8>>), CoreError> {
         let store_dir = self.store_dir()?;
         let sess = self.session.as_ref().ok_or(CoreError::VaultLocked)?;
+        let vmk = sess.vmk.unmask_or_err()?;
         let id = hex_decode_16(item_id_hex).ok_or(CoreError::InvalidInput("item_id_hex"))?;
         let (summary, chunk_count) = sess.catalog.get_item_summary_and_chunk_count(&id)?;
         let preview = if chunk_count == 0 || summary.size_bytes == 0 {
             Zeroizing::new(Vec::new())
         } else {
-            let chunk0 =
-                sess.catalog
-                    .read_item_chunk(&store_dir, &sess.vault_id, &sess.vmk, &id, 0)?;
+            let chunk0 = sess
+                .catalog
+                .read_item_chunk(&store_dir, &sess.vault_id, &vmk, &id, 0)?;
             let take = chunk0.len().min(META_PREVIEW_CAP_BYTES);
             Zeroizing::new(chunk0[..take].to_vec())
         };
@@ -2181,10 +2406,11 @@ impl StrongHoldEngine {
     ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
         let store_dir = self.store_dir()?;
         let sess = self.session.as_ref().ok_or(CoreError::VaultLocked)?;
+        let vmk = sess.vmk.unmask_or_err()?;
         let id = hex_decode_16(item_id_hex).ok_or(CoreError::InvalidInput("item_id_hex"))?;
         Ok(sess
             .catalog
-            .read_item_chunk(&store_dir, &sess.vault_id, &sess.vmk, &id, chunk_index)?)
+            .read_item_chunk(&store_dir, &sess.vault_id, &vmk, &id, chunk_index)?)
     }
 
     /// Verifies that the session owning `plan` is still active and that the target item still
@@ -2215,10 +2441,11 @@ impl StrongHoldEngine {
     ) -> Result<PreparedItemVerification, CoreError> {
         let store_dir = self.store_dir()?;
         let sess = self.session.as_ref().ok_or(CoreError::VaultLocked)?;
+        let vmk = sess.vmk.unmask_or_err()?;
         let id = hex_decode_16(item_id_hex).ok_or(CoreError::InvalidInput("item_id_hex"))?;
         let (summary, dek, chunk_blocks) =
             sess.catalog
-                .unwrap_item_stream_plan(&sess.vault_id, &sess.vmk, &id)?;
+                .unwrap_item_stream_plan(&sess.vault_id, &vmk, &id)?;
         Ok(PreparedItemVerification {
             owner_session_id: sess.session_id,
             store_dir,
@@ -2242,6 +2469,7 @@ impl StrongHoldEngine {
     ) -> Result<Vec<u8>, CoreError> {
         let store_dir = self.store_dir()?;
         let sess = self.session.as_ref().ok_or(CoreError::VaultLocked)?;
+        let vmk = sess.vmk.unmask_or_err()?;
 
         let summaries = if let Some(id_hex) = single_item_id_hex.filter(|s| !s.is_empty()) {
             let id = hex_decode_16(id_hex).ok_or(CoreError::InvalidInput("item_id_hex"))?;
@@ -2265,7 +2493,7 @@ impl StrongHoldEngine {
             let id = hex_decode_16(&sum.id).ok_or(CoreError::InvalidInput("item_id_hex"))?;
             let (_, bytes) =
                 sess.catalog
-                    .read_item_payload(&store_dir, &sess.vault_id, &sess.vmk, &id)?;
+                    .read_item_payload(&store_dir, &sess.vault_id, &vmk, &id)?;
             records.push(ExportedItemRecord {
                 kind: sum.kind,
                 title: sum.title,
@@ -2448,7 +2676,9 @@ fn sweep_quick_drops_and_reseal_marker_cancellable(
     let index_block_id = pending.payload.index_block_id;
     let vault_id = pending.vault_id;
     let marker_block_id = pending.marker_block_id;
-    let marker_key = Key32::from_bytes(*pending.marker_key.as_bytes());
+    let Ok(marker_key) = pending.marker_key.unmask_or_err() else {
+        return;
+    };
     let mut current_blocks: BTreeSet<[u8; 16]> = pending
         .record_for_recovery
         .decoy_live_blocks
@@ -2763,6 +2993,13 @@ fn resolve_duress_marker_write_key(
     Err(CoreError::Unauthorized)
 }
 
+fn derive_duress_marker_hdr_v3_key(
+    marker_key: &Key32,
+    vault_id: &[u8; 32],
+) -> Result<Key32, CoreError> {
+    Ok(derive_subkey(marker_key, vault_id, "duress.marker.hdr.v3")?)
+}
+
 fn write_duress_marker_block(
     store_dir: &Path,
     vault_id: &[u8; 32],
@@ -2771,8 +3008,76 @@ fn write_duress_marker_block(
     record: &DuressPendingRecord,
     rng: &mut dyn Csprng,
 ) -> Result<(), CoreError> {
+    let mut body_record = record.clone();
+    body_record.version = DURESS_MARKER_V3;
+    let body_json = Zeroizing::new(
+        serde_json::to_vec(&body_record)
+            .map_err(|_| StoreError::CorruptFormat("duress_marker_encode"))?,
+    );
+    if body_json.len() > MAX_DURESS_MARKER_BYTES {
+        return Err(CoreError::Store(StoreError::CorruptFormat(
+            "duress_marker_too_large",
+        )));
+    }
+    let body_paged = encode_pages(marker_key, vault_id, marker_block_id, &body_json, rng)?;
+    if body_paged.is_empty() || !body_paged.len().is_multiple_of(PAGE_BYTES) {
+        return Err(CoreError::Store(StoreError::CorruptFormat(
+            "duress_marker_body_alignment",
+        )));
+    }
+    let total_bytes = PAGE_BYTES
+        .checked_add(body_paged.len())
+        .ok_or(CoreError::Store(StoreError::CorruptFormat(
+            "duress_marker_too_large",
+        )))?;
+    if total_bytes > MAX_DURESS_MARKER_BYTES {
+        return Err(CoreError::Store(StoreError::CorruptFormat(
+            "duress_marker_too_large",
+        )));
+    }
+    let body_pages = u32::try_from(body_paged.len() / PAGE_BYTES)
+        .map_err(|_| StoreError::CorruptFormat("duress_marker_page_overflow"))?;
+
+    let hdr = DuressMarkerHeaderV3 {
+        version: DURESS_MARKER_V3,
+        op_id: body_record.op_id,
+        primary_slot_index: body_record.primary_slot_index,
+        primary_alias_index: body_record.primary_alias_index,
+        decoy_index_block_id: body_record.decoy_index_block_id,
+        body_pages,
+    };
+    let hdr_json = Zeroizing::new(
+        serde_json::to_vec(&hdr)
+            .map_err(|_| StoreError::CorruptFormat("duress_marker_hdr_encode"))?,
+    );
+    let hdr_key = derive_duress_marker_hdr_v3_key(marker_key, vault_id)?;
+    let hdr_paged = encode_pages(&hdr_key, vault_id, marker_block_id, &hdr_json, rng)?;
+    if hdr_paged.len() != PAGE_BYTES {
+        return Err(CoreError::Store(StoreError::CorruptFormat(
+            "duress_marker_hdr_size",
+        )));
+    }
+
+    let mut combined = Vec::with_capacity(total_bytes);
+    combined.extend_from_slice(&hdr_paged);
+    combined.extend_from_slice(&body_paged);
+    write_synced(&block_path(store_dir, marker_block_id), &combined)?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn write_duress_marker_block_legacy_v2(
+    store_dir: &Path,
+    vault_id: &[u8; 32],
+    marker_block_id: &[u8; 16],
+    marker_key: &Key32,
+    record: &DuressPendingRecord,
+    rng: &mut dyn Csprng,
+) -> Result<(), CoreError> {
+    let mut v2_rec = record.clone();
+    v2_rec.version = DURESS_MARKER_V2;
     let json = Zeroizing::new(
-        serde_json::to_vec(record)
+        serde_json::to_vec(&v2_rec)
             .map_err(|_| StoreError::CorruptFormat("duress_marker_encode"))?,
     );
     if json.len() > MAX_DURESS_MARKER_BYTES {
@@ -2802,18 +3107,74 @@ fn try_read_duress_marker_block(
     let Ok(file_len) = f.metadata().map(|m| m.len()) else {
         return DuressMarkerReadOutcome::NotMarker;
     };
-    let max_marker_bytes = MAX_DURESS_MARKER_BYTES as u64;
-    if file_len < (PAGE_BYTES as u64) || file_len > max_marker_bytes {
+    if file_len < (PAGE_BYTES as u64) {
         return DuressMarkerReadOutcome::NotMarker;
     }
-    let Ok(min_pages) = u32::try_from(file_len.div_ceil(PAGE_BYTES as u64)) else {
-        return DuressMarkerReadOutcome::NotMarker;
-    };
     let mut first_page = [0u8; PAGE_BYTES];
     if f.read_exact(&mut first_page).is_err() {
         return DuressMarkerReadOutcome::NotMarker;
     }
 
+    // 1. O(1) v3 1-page self-authenticating header probe (`duress.marker.hdr.v3`, `total_pages = 1`).
+    //    If page 0 authenticates under `hdr_key`, ANY truncation (even to 4096 B on a 16+-page
+    //    marker), unaligned tail, corrupt body page, or header/body mismatch fails closed!
+    for marker_key in candidate_keys {
+        let Ok(hdr_key) = derive_duress_marker_hdr_v3_key(marker_key, vault_id) else {
+            continue;
+        };
+        let Ok(hdr_plain) = decode_pages(&hdr_key, vault_id, block_id, &first_page) else {
+            continue;
+        };
+        let Ok(hdr) = serde_json::from_slice::<DuressMarkerHeaderV3>(&hdr_plain) else {
+            return DuressMarkerReadOutcome::CorruptAuthenticated;
+        };
+        let Some(expected_len) = u64::from(hdr.body_pages)
+            .checked_add(1)
+            .and_then(|pages| pages.checked_mul(PAGE_BYTES as u64))
+        else {
+            return DuressMarkerReadOutcome::CorruptAuthenticated;
+        };
+        if hdr.version != DURESS_MARKER_V3
+            || hdr.primary_slot_index > 1
+            || hdr.primary_alias_index > 1
+            || hdr.body_pages < 1
+            || file_len != expected_len
+            || file_len > (MAX_DURESS_MARKER_BYTES as u64)
+        {
+            return DuressMarkerReadOutcome::CorruptAuthenticated;
+        }
+        let Ok(body_len) = usize::try_from(file_len - (PAGE_BYTES as u64)) else {
+            return DuressMarkerReadOutcome::CorruptAuthenticated;
+        };
+        let mut body_disk = vec![0u8; body_len];
+        if f.read_exact(&mut body_disk).is_err() {
+            return DuressMarkerReadOutcome::CorruptAuthenticated;
+        }
+        let Ok(body_plain) = decode_pages(marker_key, vault_id, block_id, &body_disk) else {
+            return DuressMarkerReadOutcome::CorruptAuthenticated;
+        };
+        let Ok(rec) = serde_json::from_slice::<DuressPendingRecord>(&body_plain) else {
+            return DuressMarkerReadOutcome::CorruptAuthenticated;
+        };
+        if rec.version != DURESS_MARKER_V3
+            || rec.op_id != hdr.op_id
+            || rec.primary_slot_index != hdr.primary_slot_index
+            || rec.primary_alias_index != hdr.primary_alias_index
+            || rec.decoy_index_block_id != hdr.decoy_index_block_id
+        {
+            return DuressMarkerReadOutcome::CorruptAuthenticated;
+        }
+        return DuressMarkerReadOutcome::Recovered(rec);
+    }
+
+    // 2. Legacy v2 fallback probe (`v0.2.1`..`v0.2.3` markers without a separate header page).
+    let max_marker_bytes = MAX_DURESS_MARKER_BYTES as u64;
+    if file_len > max_marker_bytes {
+        return DuressMarkerReadOutcome::NotMarker;
+    }
+    let Ok(min_pages) = u32::try_from(file_len.div_ceil(PAGE_BYTES as u64)) else {
+        return DuressMarkerReadOutcome::NotMarker;
+    };
     let max_probe_pages = min_pages.max(8);
     let mut matched: Option<(&Key32, u32)> = None;
     'probe: for cand_pages in min_pages..=max_probe_pages {
@@ -2828,9 +3189,6 @@ fn try_read_duress_marker_block(
         return DuressMarkerReadOutcome::NotMarker;
     };
 
-    // `derive_duress_hw_marker_key` uses a dedicated `"duress.marker.hw.v2"` domain label, so only
-    // a genuine hardware-keyed duress marker can authenticate page 0. Any truncated/unaligned tail,
-    // corrupted subsequent page, or JSON decode failure must fail closed rather than clearing duress!
     if authed_total_pages != min_pages || !file_len.is_multiple_of(PAGE_BYTES as u64) {
         return DuressMarkerReadOutcome::CorruptAuthenticated;
     }
@@ -2849,7 +3207,8 @@ fn try_read_duress_marker_block(
     let Ok(rec) = serde_json::from_slice::<DuressPendingRecord>(&plain) else {
         return DuressMarkerReadOutcome::CorruptAuthenticated;
     };
-    if rec.version != 2 || rec.primary_slot_index > 1 || rec.primary_alias_index > 1 {
+    if rec.version != DURESS_MARKER_V2 || rec.primary_slot_index > 1 || rec.primary_alias_index > 1
+    {
         return DuressMarkerReadOutcome::CorruptAuthenticated;
     }
     DuressMarkerReadOutcome::Recovered(rec)
@@ -3200,7 +3559,10 @@ mod tests {
             .collect();
         assert_eq!(marker_diff.len(), 1);
         let marker_blk_path = block_path(&tmp.join("store"), &marker_diff[0]);
-        assert_eq!(fs::metadata(&marker_blk_path).unwrap().len(), 4096);
+        assert_eq!(
+            fs::metadata(&marker_blk_path).map_or(0, |m| m.len()),
+            2 * (PAGE_BYTES as u64)
+        );
 
         // Verify durable manifest & pre-existing blocks were NOT mutated before silicon deletion completes
         assert_eq!(

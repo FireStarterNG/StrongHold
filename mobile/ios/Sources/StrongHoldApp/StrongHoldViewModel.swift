@@ -69,6 +69,8 @@ public struct FfiItemSummary: Codable, Identifiable, Equatable {
     public let size_bytes: UInt64
     public let created_at_unix: UInt64
     public let updated_at_unix: UInt64
+    public let source_delete_pending: Bool?
+    public let revision_tag: String?
 }
 
 public struct FfiResponse: Codable {
@@ -83,6 +85,7 @@ public struct FfiResponse: Codable {
     public let archive_b64: String?
     public let imported_count: Int?
     public let stream_id: String?
+    public let stream_blake3_hex: String?
     public let chunk_count: Int?
     public let preview_b64: String?
     public let blake3_hex: String?
@@ -101,6 +104,7 @@ public struct FfiResponse: Codable {
             archive_b64: nil,
             imported_count: nil,
             stream_id: nil,
+            stream_blake3_hex: nil,
             chunk_count: nil,
             preview_b64: nil,
             blake3_hex: nil,
@@ -1601,11 +1605,48 @@ public final class StrongHoldViewModel: ObservableObject {
         }
     }
 
-    nonisolated private static func formatTransferBytes(_ b: UInt64) -> String {
+    nonisolated public static func formatSummaryBytes(_ b: UInt64) -> String {
+        let posix = Locale(identifier: "en_US_POSIX")
         if b < 1024 { return "\(b) B" }
-        if b < 1024 * 1024 { return String(format: "%.1f KiB", Double(b) / 1024.0) }
-        if b < 1024 * 1024 * 1024 { return String(format: "%.1f MiB", Double(b) / (1024.0 * 1024.0)) }
-        return String(format: "%.2f GiB", Double(b) / (1024.0 * 1024.0 * 1024.0))
+        if b < 1024 * 1024 {
+            return String(format: "%.1f KiB", locale: posix, Double(b) / 1024.0)
+        }
+        let binary: String
+        if b < 1024 * 1024 * 1024 {
+            binary = String(format: "%.2f MiB", locale: posix, Double(b) / (1024.0 * 1024.0))
+        } else {
+            binary = String(format: "%.2f GiB", locale: posix, Double(b) / (1024.0 * 1024.0 * 1024.0))
+        }
+        let decimal: String
+        if b >= 1_000_000_000 {
+            decimal = String(format: "%.2f GB", locale: posix, Double(b) / 1_000_000_000.0)
+        } else {
+            decimal = String(format: "%.2f MB", locale: posix, Double(b) / 1_000_000.0)
+        }
+        return "\(binary) (\(decimal))"
+    }
+
+    nonisolated public static func formatDetailBytes(_ b: UInt64) -> String {
+        if b < 1024 { return "\(b) B" }
+        return "\(formatSummaryBytes(b)) \u{00B7} \(formatGroupedBytes(b)) B"
+    }
+
+    nonisolated public static func formatGroupedBytes(_ b: UInt64) -> String {
+        let digits = Array(String(b))
+        guard digits.count > 3 else { return String(digits) }
+        var out: [Character] = []
+        out.reserveCapacity(digits.count + (digits.count - 1) / 3)
+        for (idx, ch) in digits.enumerated() {
+            if idx > 0 && (digits.count - idx) % 3 == 0 {
+                out.append(",")
+            }
+            out.append(ch)
+        }
+        return String(out)
+    }
+
+    nonisolated private static func formatTransferBytes(_ b: UInt64) -> String {
+        formatSummaryBytes(b)
     }
 
     nonisolated private static func formatLargeHeaderPreview(_ prefixData: Data, totalBytes: UInt64) -> String {

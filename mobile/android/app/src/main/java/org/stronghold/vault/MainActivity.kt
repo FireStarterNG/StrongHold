@@ -1,9 +1,13 @@
 package org.stronghold.vault
 
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
 import android.os.Bundle
 import android.view.MotionEvent
 import android.view.WindowManager
 import androidx.activity.compose.setContent
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.biometric.BiometricManager
@@ -28,23 +32,41 @@ import org.stronghold.vault.ui.VaultHomeScreen
 
 class MainActivity : FragmentActivity() {
 
+    private class OpenDocumentWithWritePermission : ActivityResultContracts.OpenDocument() {
+        override fun createIntent(context: Context, input: Array<String>): Intent {
+            return super.createIntent(context, input).apply {
+                addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
+        }
+    }
+
     private val viewModel: StrongHoldViewModel by viewModels()
-    private lateinit var forensicLifecycle: CounterForensicLifecycle
-    private var pendingImportPassphrase: String? = null
 
     private val importPhotoLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
-        forensicLifecycle.endSystemDocumentPickerFlow()
+        viewModel.endSystemDocumentPickerFlow()
         if (uri != null) {
             viewModel.importMediaFromUri(uri, VaultItemKind.PHOTO)
         }
     }
 
-    private val importDocumentLauncher = registerForActivityResult(
+    private val importDocumentCopyLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
-        forensicLifecycle.endSystemDocumentPickerFlow()
+        viewModel.endSystemDocumentPickerFlow()
+        if (uri != null) {
+            viewModel.importMediaFromUri(uri, VaultItemKind.DOCUMENT)
+        }
+    }
+
+    private val importDocumentMoveLauncher = registerForActivityResult(
+        OpenDocumentWithWritePermission()
+    ) { uri ->
+        viewModel.endSystemDocumentPickerFlow()
         if (uri != null) {
             viewModel.importMediaFromUri(uri, VaultItemKind.DOCUMENT)
         }
@@ -53,7 +75,7 @@ class MainActivity : FragmentActivity() {
     private val quickDropPhotoLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
-        forensicLifecycle.endSystemDocumentPickerFlow()
+        viewModel.endSystemDocumentPickerFlow()
         if (uri != null) {
             viewModel.submitQuickDropUri(uri, asPhoto = true)
         }
@@ -62,7 +84,7 @@ class MainActivity : FragmentActivity() {
     private val quickDropFileLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
-        forensicLifecycle.endSystemDocumentPickerFlow()
+        viewModel.endSystemDocumentPickerFlow()
         if (uri != null) {
             viewModel.submitQuickDropUri(uri, asPhoto = false)
         }
@@ -71,7 +93,7 @@ class MainActivity : FragmentActivity() {
     private val saveShvaultLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
-        forensicLifecycle.endSystemDocumentPickerFlow()
+        viewModel.endSystemDocumentPickerFlow()
         if (uri != null) {
             viewModel.writePendingExportToUri(uri)
         }
@@ -80,7 +102,7 @@ class MainActivity : FragmentActivity() {
     private val saveDecryptedFileLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("*/*")
     ) { uri ->
-        forensicLifecycle.endSystemDocumentPickerFlow()
+        viewModel.endSystemDocumentPickerFlow()
         if (uri != null) {
             viewModel.exportItemStreamingToUri(uri)
         } else {
@@ -91,12 +113,17 @@ class MainActivity : FragmentActivity() {
     private val openShvaultLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
-        forensicLifecycle.endSystemDocumentPickerFlow()
-        val pass = pendingImportPassphrase
-        pendingImportPassphrase = null
+        viewModel.endSystemDocumentPickerFlow()
+        val pass = viewModel.consumePendingImportPassphrase()
         if (uri != null) {
             viewModel.importShvaultFromUri(uri, pass)
         }
+    }
+
+    private val mediaDeleteConsentLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        viewModel.onMediaStoreDeleteConsentResult(result.resultCode == Activity.RESULT_OK)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -108,16 +135,6 @@ class MainActivity : FragmentActivity() {
         )
         super.onCreate(savedInstanceState)
 
-        forensicLifecycle = CounterForensicLifecycle(
-            context = this,
-            onZeroized = {
-                runOnUiThread {
-                    viewModel.lockAndZeroizeImmediate()
-                }
-            }
-        )
-        forensicLifecycle.start()
-
         setContent {
             StrongHoldTheme {
                 NoPersonalizedLearningImeScope {
@@ -125,147 +142,177 @@ class MainActivity : FragmentActivity() {
                         modifier = Modifier.fillMaxSize(),
                         color = MaterialTheme.colorScheme.background
                     ) {
-                    val state by viewModel.uiState.collectAsState()
-                    val transferActive = state.transferLabel != null
-                    LaunchedEffect(transferActive) {
-                        forensicLifecycle.setTransferActive(transferActive)
-                        if (transferActive) {
-                            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                        } else {
-                            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                        }
-                    }
-
-                    when {
-                        !state.ready -> {
-                            Box(
-                                modifier = Modifier.fillMaxSize(),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                CircularProgressIndicator()
+                        val state by viewModel.uiState.collectAsState()
+                        val transferActive = state.transferLabel != null
+                        LaunchedEffect(transferActive) {
+                            viewModel.setTransferActive(transferActive)
+                            if (transferActive) {
+                                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            } else {
+                                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                             }
                         }
-                        !state.status.initialized -> {
-                            ProvisioningScreen(
-                                siliconTier = state.siliconTier,
-                                busy = state.busy,
-                                errorMessage = state.errorMessage,
-                                onProvision = { primary, duress, armBio, seedDecoy ->
-                                    viewModel.provisionVault(primary, duress, armBio, seedDecoy)
-                                }
-                            )
-                        }
-                        !state.status.unlocked -> {
-                            UnlockScreen(
-                                siliconTier = state.siliconTier,
-                                biometricTrapArmed = state.biometricTrapArmed,
-                                quickDropAvailable = state.status.quickDropAvailable,
-                                busy = state.busy,
-                                transferProgress = state.transferProgress,
-                                transferLabel = state.transferLabel,
-                                transientMessage = state.transientMessage,
-                                errorMessage = state.errorMessage,
-                                onUnlockPassphrase = { pass ->
-                                    viewModel.unlockWithPassphrase(pass)
-                                },
-                                onRequestBiometricPrompt = {
-                                    launchExplicitBiometricHoneyTrapPrompt()
-                                },
-                                onQuickDropNote = { title, body, tags ->
-                                    viewModel.submitQuickDropNote(title, body, tags)
-                                },
-                                onQuickDropPickPhoto = {
-                                    forensicLifecycle.beginSystemDocumentPickerFlow()
-                                    quickDropPhotoLauncher.launch(arrayOf("image/*"))
-                                },
-                                onQuickDropPickFile = {
-                                    forensicLifecycle.beginSystemDocumentPickerFlow()
-                                    quickDropFileLauncher.launch(arrayOf("*/*"))
-                                }
-                            )
-                        }
-                        else -> {
-                            VaultHomeScreen(
-                                state = state,
-                                onLockNow = {
-                                    forensicLifecycle.triggerImmediateZeroize("manual_lock")
-                                },
-                                onSearchAndFilter = { q, cat ->
-                                    viewModel.updateSearchAndFilter(q, cat)
-                                },
-                                onOpenItem = { id ->
-                                    viewModel.openItemDetail(id)
-                                },
-                                onCloseDetail = {
-                                    viewModel.closeItemDetail()
-                                },
-                                onSaveNote = { id, title, sub, tags, body ->
-                                    viewModel.saveNote(id, title, sub, tags, body)
-                                },
-                                onSaveCredential = { id, title, tags, cred ->
-                                    viewModel.saveCredential(id, title, tags, cred)
-                                },
-                                onPickPhotoToImport = {
-                                    forensicLifecycle.beginSystemDocumentPickerFlow()
-                                    importPhotoLauncher.launch(arrayOf("image/*"))
-                                },
-                                onPickDocumentToImport = {
-                                    forensicLifecycle.beginSystemDocumentPickerFlow()
-                                    importDocumentLauncher.launch(arrayOf("*/*"))
-                                },
-                                onDeleteItem = { id ->
-                                    viewModel.deleteItem(id)
-                                },
-                                onSelectPdfPage = { pageIdx ->
-                                    viewModel.selectPdfPage(pageIdx)
-                                },
-                                onVerifyLargeItemIntegrity = { itemId ->
-                                    viewModel.verifyActiveLargeFileIntegrity(itemId)
-                                },
-                                onStreamExportItem = { itemId, title ->
-                                    viewModel.requestStreamExportItem(itemId, title) { suggestedName ->
-                                        forensicLifecycle.beginSystemDocumentPickerFlow()
-                                        saveDecryptedFileLauncher.launch(suggestedName)
-                                    }
-                                },
-                                onCopySensitive = { label, secret ->
-                                    viewModel.copySensitiveSecretWithAutoClear(label, secret)
-                                },
-                                onCopyPublic = { label, value ->
-                                    viewModel.copyPublicValueToClipboard(label, value)
-                                },
-                                onExportShvault = { singleId, recipientPk, exportPass ->
-                                    viewModel.prepareShvaultExport(
-                                        singleItemId = singleId,
-                                        recipientPqPubkeyB64 = recipientPk,
-                                        exportPassphrase = exportPass,
-                                        onReadyToSaveDocument = { suggestedName ->
-                                            forensicLifecycle.beginSystemDocumentPickerFlow()
-                                            saveShvaultLauncher.launch(suggestedName)
-                                        }
+
+                        val deleteSender = state.pendingSourceDeleteIntentSender
+                        LaunchedEffect(deleteSender) {
+                            if (deleteSender != null) {
+                                viewModel.onMediaStoreDeleteIntentLaunched()
+                                val launched = runCatching {
+                                    mediaDeleteConsentLauncher.launch(
+                                        IntentSenderRequest.Builder(deleteSender).build()
                                     )
-                                },
-                                onRequestImportShvaultFile = { exportPass ->
-                                    pendingImportPassphrase = exportPass
-                                    forensicLifecycle.beginSystemDocumentPickerFlow()
-                                    openShvaultLauncher.launch(arrayOf("*/*"))
-                                },
-                                onDismissMessages = {
-                                    viewModel.dismissMessages()
+                                }.isSuccess
+                                if (!launched) {
+                                    viewModel.onMediaStoreDeleteConsentResult(false)
                                 }
-                            )
+                            }
+                        }
+
+                        when {
+                            !state.ready -> {
+                                Box(
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    CircularProgressIndicator()
+                                }
+                            }
+                            !state.status.initialized -> {
+                                ProvisioningScreen(
+                                    siliconTier = state.siliconTier,
+                                    busy = state.busy,
+                                    errorMessage = state.errorMessage,
+                                    onProvision = { primary, duress, armBio, seedDecoy ->
+                                        viewModel.provisionVault(primary, duress, armBio, seedDecoy)
+                                    }
+                                )
+                            }
+                            !state.status.unlocked -> {
+                                UnlockScreen(
+                                    siliconTier = state.siliconTier,
+                                    biometricTrapArmed = state.biometricTrapArmed,
+                                    quickDropAvailable = state.status.quickDropAvailable,
+                                    usbDataConnected = state.usbDataConnected,
+                                    busy = state.busy,
+                                    transferProgress = state.transferProgress,
+                                    transferLabel = state.transferLabel,
+                                    transientMessage = state.transientMessage,
+                                    errorMessage = state.errorMessage,
+                                    onUnlockPassphrase = { pass ->
+                                        viewModel.unlockWithPassphrase(pass)
+                                    },
+                                    onRequestBiometricPrompt = {
+                                        launchExplicitBiometricHoneyTrapPrompt()
+                                    },
+                                    onQuickDropNote = { title, body, tags ->
+                                        viewModel.submitQuickDropNote(title, body, tags)
+                                    },
+                                    onQuickDropPickPhoto = {
+                                        viewModel.beginSystemDocumentPickerFlow()
+                                        quickDropPhotoLauncher.launch(arrayOf("image/*"))
+                                    },
+                                    onQuickDropPickFile = {
+                                        viewModel.beginSystemDocumentPickerFlow()
+                                        quickDropFileLauncher.launch(arrayOf("*/*"))
+                                    }
+                                )
+                            }
+                            else -> {
+                                VaultHomeScreen(
+                                    state = state,
+                                    onLockNow = {
+                                        viewModel.triggerManualLock()
+                                    },
+                                    onSearchAndFilter = { q, cat ->
+                                        viewModel.updateSearchAndFilter(q, cat)
+                                    },
+                                    onToggleMoveIntoVault = { enabled ->
+                                        viewModel.setMoveIntoVaultEnabled(enabled)
+                                    },
+                                    onMarkSourceDeleteResolved = { itemId ->
+                                        viewModel.markSourceDeleteResolved(itemId)
+                                    },
+                                    onOpenItem = { id ->
+                                        viewModel.openItemDetail(id)
+                                    },
+                                    onCloseDetail = {
+                                        viewModel.closeItemDetail()
+                                    },
+                                    onSaveNote = { id, title, sub, tags, body ->
+                                        viewModel.saveNote(id, title, sub, tags, body)
+                                    },
+                                    onSaveCredential = { id, title, tags, cred ->
+                                        viewModel.saveCredential(id, title, tags, cred)
+                                    },
+                                    onPickPhotoToImport = {
+                                        viewModel.beginSystemDocumentPickerFlow()
+                                        importPhotoLauncher.launch(arrayOf("image/*"))
+                                    },
+                                    onPickDocumentToImport = {
+                                        viewModel.beginSystemDocumentPickerFlow()
+                                        if (state.moveIntoVaultEnabled) {
+                                            importDocumentMoveLauncher.launch(arrayOf("*/*"))
+                                        } else {
+                                            importDocumentCopyLauncher.launch(arrayOf("*/*"))
+                                        }
+                                    },
+                                    onDeleteItem = { id ->
+                                        viewModel.deleteItem(id)
+                                    },
+                                    onSelectPdfPage = { pageIdx ->
+                                        viewModel.selectPdfPage(pageIdx)
+                                    },
+                                    onVerifyLargeItemIntegrity = { itemId ->
+                                        viewModel.verifyActiveLargeFileIntegrity(itemId)
+                                    },
+                                    onStreamExportItem = { itemId ->
+                                        viewModel.requestStreamExportItem(itemId, moveOut = false) { suggestedName ->
+                                            viewModel.beginSystemDocumentPickerFlow()
+                                            saveDecryptedFileLauncher.launch(suggestedName)
+                                        }
+                                    },
+                                    onMoveOutItem = { itemId ->
+                                        viewModel.requestStreamExportItem(itemId, moveOut = true) { suggestedName ->
+                                            viewModel.beginSystemDocumentPickerFlow()
+                                            saveDecryptedFileLauncher.launch(suggestedName)
+                                        }
+                                    },
+                                    onCopySensitive = { label, secret ->
+                                        viewModel.copySensitiveSecretWithAutoClear(label, secret)
+                                    },
+                                    onCopyPublic = { label, value ->
+                                        viewModel.copyPublicValueToClipboard(label, value)
+                                    },
+                                    onExportShvault = { singleId, recipientPk, exportPass ->
+                                        viewModel.prepareShvaultExport(
+                                            singleItemId = singleId,
+                                            recipientPqPubkeyB64 = recipientPk,
+                                            exportPassphrase = exportPass,
+                                            onReadyToSaveDocument = { suggestedName ->
+                                                viewModel.beginSystemDocumentPickerFlow()
+                                                saveShvaultLauncher.launch(suggestedName)
+                                            }
+                                        )
+                                    },
+                                    onRequestImportShvaultFile = { exportPass ->
+                                        viewModel.setPendingImportPassphrase(exportPass)
+                                        viewModel.beginSystemDocumentPickerFlow()
+                                        openShvaultLauncher.launch(arrayOf("*/*"))
+                                    },
+                                    onDismissMessages = {
+                                        viewModel.dismissMessages()
+                                    }
+                                )
+                            }
                         }
                     }
                 }
             }
         }
     }
-    }
 
     override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
-        if (::forensicLifecycle.isInitialized) {
-            forensicLifecycle.recordUserInteraction()
-        }
+        viewModel.recordUserInteraction()
         return super.dispatchTouchEvent(ev)
     }
 
@@ -274,16 +321,7 @@ class MainActivity : FragmentActivity() {
         if (!isChangingConfigurations) {
             viewModel.scrubClipboardImmediate()
         }
-        if (::forensicLifecycle.isInitialized) {
-            forensicLifecycle.onActivityStopped(isChangingConfigurations)
-        }
-    }
-
-    override fun onDestroy() {
-        if (::forensicLifecycle.isInitialized) {
-            forensicLifecycle.stop()
-        }
-        super.onDestroy()
+        viewModel.onActivityStopped(isChangingConfigurations)
     }
 
     /**

@@ -1,8 +1,47 @@
 //! Panic-safe, strict UTF-16 Android JNI entrypoints for `org.stronghold.vault.StrongHoldBridge`.
 
 use core::ffi::c_void;
-use stronghold_store::STREAM_CHUNK_PLAIN_MAX;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use stronghold_store::{STREAM_CHUNK_PLAIN_MAX, hex_encode_16};
 use zeroize::{Zeroize as _, Zeroizing};
+
+const MAX_BLAKE3_HANDLES: usize = 32;
+static NEXT_BLAKE3_HANDLE: AtomicI64 = AtomicI64::new(1);
+static BLAKE3_HANDLES: OnceLock<Mutex<BTreeMap<i64, blake3::Hasher>>> = OnceLock::new();
+
+fn blake3_handle_table() -> &'static Mutex<BTreeMap<i64, blake3::Hasher>> {
+    BLAKE3_HANDLES.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Resets and drops all active JNI streaming `BLAKE3` hashers on `zeroize_global_engine()` / `Lock`.
+pub(crate) fn clear_all_blake3_handles() {
+    let mut guard = match blake3_handle_table().lock() {
+        Ok(g) => g,
+        Err(poisoned) => {
+            let g = poisoned.into_inner();
+            blake3_handle_table().clear_poison();
+            g
+        }
+    };
+    for hasher in guard.values_mut() {
+        hasher.reset();
+    }
+    guard.clear();
+}
+
+fn format_blake3_hex(digest: &blake3::Hash) -> String {
+    let bytes = digest.as_bytes();
+    let mut hi = [0u8; 16];
+    let mut lo = [0u8; 16];
+    hi.copy_from_slice(&bytes[..16]);
+    lo.copy_from_slice(&bytes[16..]);
+    let mut out = String::with_capacity(64);
+    out.push_str(&hex_encode_16(&hi));
+    out.push_str(&hex_encode_16(&lo));
+    out
+}
 
 use crate::dispatch::{
     dispatch_global_json, dispatch_read_item_chunk, dispatch_stream_write_chunk,
@@ -403,4 +442,196 @@ pub unsafe extern "system" fn Java_org_stronghold_vault_StrongHoldBridge_readIte
         jarr
     });
     outcome.unwrap_or(core::ptr::null_mut())
+}
+
+/// JNI entrypoint: `org.stronghold.vault.StrongHoldBridge.blake3New(): Long`.
+///
+/// Allocates a bounded (`<= 32` concurrent) integer-indexed streaming `BLAKE3-256` hasher handle
+/// (`> 0` on success, `0L` if full or faulted) with `0` raw pointers exposed across JNI.
+///
+/// # Safety
+/// Invoked by Android ART runtime (or test mock JNI harness); pointers are not dereferenced.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_stronghold_vault_StrongHoldBridge_blake3New(
+    _env: *mut c_void,
+    _class: *mut c_void,
+) -> i64 {
+    let res = std::panic::catch_unwind(|| {
+        let mut guard = match blake3_handle_table().lock() {
+            Ok(g) => g,
+            Err(poisoned) => {
+                let g = poisoned.into_inner();
+                blake3_handle_table().clear_poison();
+                g
+            }
+        };
+        if guard.len() >= MAX_BLAKE3_HANDLES {
+            return 0;
+        }
+        let mut handle = NEXT_BLAKE3_HANDLE.fetch_add(1, Ordering::Relaxed);
+        while handle <= 0 || guard.contains_key(&handle) {
+            handle = NEXT_BLAKE3_HANDLE.fetch_add(1, Ordering::Relaxed);
+        }
+        guard.insert(handle, blake3::Hasher::new());
+        handle
+    });
+    res.unwrap_or(0)
+}
+
+/// JNI entrypoint: `org.stronghold.vault.StrongHoldBridge.blake3Update(handle: Long, chunk: ByteArray, length: Int): Boolean`.
+///
+/// Copies `[0..length]` (`<= 4 MiB`) into a `Zeroizing<Vec<u8>>` buffer via `GetByteArrayRegion`,
+/// feeds the indexed `BLAKE3` hasher, and returns `1` (`true`) on success or `0` (`false`) on error.
+///
+/// # Safety
+/// Must be called by Android ART runtime (or test mock JNI harness) with valid `JNIEnv*` and `jbyteArray`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_stronghold_vault_StrongHoldBridge_blake3Update(
+    env: *mut c_void,
+    _class: *mut c_void,
+    handle: i64,
+    chunk_jbytes: *mut c_void,
+    length: i32,
+) -> u8 {
+    let outcome = std::panic::catch_unwind(|| -> u8 {
+        if handle <= 0 || env.is_null() || chunk_jbytes.is_null() {
+            return 0;
+        }
+        let Ok(len_usize) = usize::try_from(length) else {
+            return 0;
+        };
+        if len_usize > STREAM_CHUNK_PLAIN_MAX {
+            return 0;
+        }
+        let table_ptr = env.cast::<*const *const c_void>();
+        // SAFETY: `env` checked non-null.
+        let vtable = unsafe { *table_ptr };
+        if vtable.is_null() || unsafe { exception_pending(table_ptr, vtable) } {
+            return 0;
+        }
+        // SAFETY: Slots 171 (`GetArrayLength`) and 200 (`GetByteArrayRegion`) are standard JNI slots.
+        let arr_len_ptr = unsafe { *vtable.add(JNI_GET_ARRAY_LENGTH_SLOT) };
+        // SAFETY: Slot 200 is within `JNINativeInterface_`.
+        let get_reg_ptr = unsafe { *vtable.add(JNI_GET_BYTE_ARRAY_REGION_SLOT) };
+        if arr_len_ptr.is_null() || get_reg_ptr.is_null() {
+            return 0;
+        }
+        // SAFETY: Function pointer signature matches JNI `GetArrayLength`.
+        let arr_len_fn: GetArrayLengthFn = unsafe { core::mem::transmute(arr_len_ptr) };
+        // SAFETY: Function pointer signature matches JNI `GetByteArrayRegion`.
+        let get_reg_fn: GetByteArrayRegionFn = unsafe { core::mem::transmute(get_reg_ptr) };
+
+        // SAFETY: Queries backing length of `chunk_jbytes`.
+        let backing_len = unsafe { arr_len_fn(table_ptr, chunk_jbytes) };
+        if backing_len < 0 || length > backing_len {
+            return 0;
+        }
+
+        let mut buf = Zeroizing::new(vec![0u8; len_usize]);
+        if len_usize > 0 {
+            // SAFETY: `buf` has initialized length `len_usize == length <= backing_len`.
+            unsafe {
+                get_reg_fn(table_ptr, chunk_jbytes, 0, length, buf.as_mut_ptr());
+            }
+            if unsafe { exception_pending(table_ptr, vtable) } {
+                return 0;
+            }
+        }
+
+        let mut guard = match blake3_handle_table().lock() {
+            Ok(g) => g,
+            Err(poisoned) => {
+                let g = poisoned.into_inner();
+                blake3_handle_table().clear_poison();
+                g
+            }
+        };
+        let Some(hasher) = guard.get_mut(&handle) else {
+            return 0;
+        };
+        hasher.update(&buf);
+        1
+    });
+    outcome.unwrap_or(0)
+}
+
+/// JNI entrypoint: `org.stronghold.vault.StrongHoldBridge.blake3Finalize(handle: Long): String?`.
+///
+/// Finalizes, resets, and removes `handle` from the bounded table, returning the 64-character
+/// lowercase hex `BLAKE3-256` digest as an ART `jstring` (or `null` if `handle` is unknown/wiped).
+///
+/// # Safety
+/// Must be called by Android ART runtime (or test mock JNI harness) with valid `JNIEnv*`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_stronghold_vault_StrongHoldBridge_blake3Finalize(
+    env: *mut c_void,
+    _class: *mut c_void,
+    handle: i64,
+) -> *mut c_void {
+    let outcome = std::panic::catch_unwind(|| -> Option<String> {
+        if handle <= 0 || env.is_null() {
+            return None;
+        }
+        let table_ptr = env.cast::<*const *const c_void>();
+        // SAFETY: `env` checked non-null.
+        let vtable = unsafe { *table_ptr };
+        if vtable.is_null() || unsafe { exception_pending(table_ptr, vtable) } {
+            return None;
+        }
+        let mut hasher = {
+            let mut guard = match blake3_handle_table().lock() {
+                Ok(g) => g,
+                Err(poisoned) => {
+                    let g = poisoned.into_inner();
+                    blake3_handle_table().clear_poison();
+                    g
+                }
+            };
+            guard.remove(&handle)?
+        };
+        let digest = hasher.finalize();
+        hasher.reset();
+        Some(format_blake3_hex(&digest))
+    });
+    let Ok(Some(mut hex)) = outcome else {
+        return core::ptr::null_mut();
+    };
+    // SAFETY: Allocates ART UTF-16 `jstring` from `hex` (checking `ExceptionCheck` first).
+    let jout = unsafe { jni_write_string(env, &hex) };
+    hex.zeroize();
+    jout
+}
+
+/// JNI entrypoint: `org.stronghold.vault.StrongHoldBridge.blake3Free(handle: Long)`.
+///
+/// Resets and releases `handle` if still active (idempotent if already finalized or wiped).
+///
+/// # Safety
+/// Invoked by Android ART runtime (or test mock JNI harness); pointers are not dereferenced.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_stronghold_vault_StrongHoldBridge_blake3Free(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    handle: i64,
+) {
+    if handle <= 0 {
+        return;
+    }
+    let _ = std::panic::catch_unwind(|| {
+        let mut guard = match blake3_handle_table().lock() {
+            Ok(g) => g,
+            Err(poisoned) => {
+                let g = poisoned.into_inner();
+                blake3_handle_table().clear_poison();
+                g
+            }
+        };
+        if let Some(mut hasher) = guard.remove(&handle) {
+            hasher.reset();
+        }
+    });
 }

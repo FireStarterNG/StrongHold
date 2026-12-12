@@ -6,14 +6,20 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.IntentSender
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.PersistableBundle
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import android.provider.MediaStore
+import android.system.Os
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -22,7 +28,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.Locale
+import java.io.FileNotFoundException
+import java.io.FileOutputStream
 
 sealed interface ActiveItemDetail {
     val summary: VaultItemSummary
@@ -68,6 +75,9 @@ data class StrongHoldUiState(
     val status: VaultStatusUi = VaultStatusUi(),
     val siliconTier: SiliconSecurityTier = SiliconSecurityTier.HARDWARE_TEE,
     val biometricTrapArmed: Boolean = false,
+    val usbDataConnected: Boolean = false,
+    val moveIntoVaultEnabled: Boolean = true,
+    val pendingSourceDeleteIntentSender: IntentSender? = null,
     val searchQuery: String = "",
     val selectedCategory: VaultItemKind? = null,
     val items: List<VaultItemSummary> = emptyList(),
@@ -78,6 +88,33 @@ data class StrongHoldUiState(
     val transferLabel: String? = null,
     val transientMessage: String? = null,
     val errorMessage: String? = null
+)
+
+private data class PreReadUriMetadata(
+    val displayName: String,
+    val mimeType: String,
+    val declaredSize: Long?,
+    val preLastModified: Long?,
+    val documentFlags: Int
+)
+
+private data class StreamImportOutcome(
+    val dispatch: DispatchResult,
+    val streamedBytes: Long = 0L,
+    val effectiveMove: Boolean = false,
+    val downgradedNonLocalMove: Boolean = false,
+    val documentFlags: Int = 0
+)
+
+private data class PendingStreamExportRequest(
+    val itemId: String,
+    val moveOut: Boolean
+)
+
+private data class PendingMediaDeleteRequest(
+    val itemId: String,
+    val sourceUri: Uri,
+    val startEpoch: Long
 )
 
 class StrongHoldViewModel(application: Application) : AndroidViewModel(application) {
@@ -94,14 +131,69 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
     private val _uiState = MutableStateFlow(StrongHoldUiState())
     val uiState: StateFlow<StrongHoldUiState> = _uiState.asStateFlow()
 
+    private val forensicLifecycle = CounterForensicLifecycle(
+        context = appContext,
+        onZeroized = {
+            lockAndZeroizeImmediate()
+        }
+    )
+
     private var clipboardClearJob: Job? = null
     private var copiedSecretActive: Boolean = false
     private val uiEpoch = java.util.concurrent.atomic.AtomicLong(0L)
     @Volatile
-    private var pendingStreamExportItemId: String? = null
+    private var pendingStreamExport: PendingStreamExportRequest? = null
+    @Volatile
+    private var pendingImportPassphrase: String? = null
+    @Volatile
+    private var pendingMediaDelete: PendingMediaDeleteRequest? = null
 
     init {
+        forensicLifecycle.start()
+        viewModelScope.launch {
+            forensicLifecycle.usbDataConnected.collect { usbActive ->
+                _uiState.update { it.copy(usbDataConnected = usbActive) }
+            }
+        }
         initializeEngine()
+    }
+
+    fun beginSystemDocumentPickerFlow() {
+        forensicLifecycle.beginSystemDocumentPickerFlow()
+    }
+
+    fun endSystemDocumentPickerFlow() {
+        forensicLifecycle.endSystemDocumentPickerFlow()
+    }
+
+    fun setTransferActive(active: Boolean) {
+        forensicLifecycle.setTransferActive(active)
+    }
+
+    fun recordUserInteraction() {
+        forensicLifecycle.recordUserInteraction()
+    }
+
+    fun onActivityStopped(isChangingConfigurations: Boolean) {
+        forensicLifecycle.onActivityStopped(isChangingConfigurations)
+    }
+
+    fun triggerManualLock() {
+        forensicLifecycle.triggerImmediateZeroize("manual_lock")
+    }
+
+    fun setPendingImportPassphrase(passphrase: String?) {
+        pendingImportPassphrase = passphrase
+    }
+
+    fun consumePendingImportPassphrase(): String? {
+        val pass = pendingImportPassphrase
+        pendingImportPassphrase = null
+        return pass
+    }
+
+    fun setMoveIntoVaultEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(moveIntoVaultEnabled = enabled) }
     }
 
     private fun initializeEngine() {
@@ -160,7 +252,9 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
     fun lockAndZeroizeImmediate() {
         val lockEpoch = uiEpoch.incrementAndGet()
         StrongHoldBridge.zeroizeNow()
-        pendingStreamExportItemId = null
+        pendingStreamExport = null
+        pendingImportPassphrase = null
+        pendingMediaDelete = null
         closeActiveDetailResources()
         scrubClipboardImmediate()
         val bioArmed = runCatching { enclave.isBiometricTrapConfigured() }.getOrDefault(false)
@@ -175,6 +269,7 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
                     pqKemPublicKeyB64 = null
                 ),
                 biometricTrapArmed = bioArmed,
+                pendingSourceDeleteIntentSender = null,
                 items = emptyList(),
                 activeDetail = null,
                 pendingExportBytes = null,
@@ -422,7 +517,12 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
         }
         viewModelScope.launch {
             val outcome = withContext(Dispatchers.IO) {
-                streamUriIntoEngine(uri = uri, kind = kind, lockedQuickDrop = true)
+                streamUriIntoEngine(
+                    uri = uri,
+                    kind = kind,
+                    lockedQuickDrop = true,
+                    moveRequested = false
+                ).dispatch
             }
             _uiState.update {
                 if (outcome.ok) {
@@ -536,6 +636,9 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun importMediaFromUri(uri: Uri, kind: VaultItemKind) {
+        val startEpoch = uiEpoch.get()
+        // Move Into Vault is strictly disabled for Photos (EXIF stripping changes digest) and Quick-Drop.
+        val moveRequested = (kind == VaultItemKind.DOCUMENT) && _uiState.value.moveIntoVaultEnabled
         _uiState.update {
             it.copy(
                 busy = true,
@@ -546,9 +649,121 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
             )
         }
         viewModelScope.launch {
-            val (streamRes, listRes) = withContext(Dispatchers.IO) {
-                val res = streamUriIntoEngine(uri = uri, kind = kind, lockedQuickDrop = false)
-                val listed = if (res.ok) {
+            data class ImportUiOutcome(
+                val ok: Boolean,
+                val status: VaultStatusUi?,
+                val items: List<VaultItemSummary>?,
+                val message: String?,
+                val error: String?,
+                val mediaConsentSender: IntentSender? = null
+            )
+
+            val uiOutcome = withContext(Dispatchers.IO) {
+                val streamOut = streamUriIntoEngine(
+                    uri = uri,
+                    kind = kind,
+                    lockedQuickDrop = false,
+                    moveRequested = moveRequested
+                )
+                val streamRes = streamOut.dispatch
+                if (!streamRes.ok) {
+                    return@withContext ImportUiOutcome(
+                        ok = false,
+                        status = null,
+                        items = null,
+                        message = null,
+                        error = streamRes.error ?: "Failed to import file."
+                    )
+                }
+
+                val committedItem = streamRes.item
+                val sourceBlake3 = streamRes.streamBlake3Hex
+                var transientNotice = if (streamOut.downgradedNonLocalMove) {
+                    "Imported copy only — provider does not support verified local source removal."
+                } else {
+                    "Saved encrypted ${kind.displayLabel.dropLast(1).lowercase()}."
+                }
+                var pendingConsentSender: IntentSender? = null
+
+                if (streamOut.effectiveMove && committedItem != null) {
+                    if (uiEpoch.get() == startEpoch && !sourceBlake3.isNullOrEmpty()) {
+                        _uiState.update { st ->
+                            if (uiEpoch.get() != startEpoch) st
+                            else st.copy(
+                                transferProgress = null,
+                                transferLabel = "Verifying 100% encrypted vault read-back (BLAKE3-256) before removing source..."
+                            )
+                        }
+                        val verifyRes = StrongHoldBridge.verifyItemIntegrity(committedItem.id)
+                        val verifiedOk = uiEpoch.get() == startEpoch &&
+                            verifyRes.ok &&
+                            verifyRes.blake3Hex == sourceBlake3 &&
+                            verifyRes.item?.sizeBytes == streamOut.streamedBytes
+
+                        if (verifiedOk) {
+                            withContext(NonCancellable) {
+                                val canDirectDelete =
+                                    (streamOut.documentFlags and CounterForensicTransferPolicy.DOC_FLAG_SUPPORTS_DELETE) != 0 ||
+                                        !CounterForensicTransferPolicy.isMediaDocumentsAuthority(uri.authority)
+                                val deletedDirectly = if (canDirectDelete) {
+                                    runCatching {
+                                        DocumentsContract.deleteDocument(appContext.contentResolver, uri)
+                                    }.getOrDefault(false)
+                                } else {
+                                    false
+                                }
+
+                                if (!deletedDirectly &&
+                                    CounterForensicTransferPolicy.isMediaDocumentsAuthority(uri.authority)
+                                ) {
+                                    val sender = runCatching {
+                                        val mediaUri = MediaStore.getMediaUri(appContext, uri)
+                                        if (mediaUri != null) {
+                                            MediaStore.createDeleteRequest(
+                                                appContext.contentResolver,
+                                                listOf(mediaUri)
+                                            ).intentSender
+                                        } else {
+                                            null
+                                        }
+                                    }.getOrNull()
+
+                                    if (sender != null && uiEpoch.get() == startEpoch) {
+                                        pendingMediaDelete = PendingMediaDeleteRequest(
+                                            itemId = committedItem.id,
+                                            sourceUri = uri,
+                                            startEpoch = startEpoch
+                                        )
+                                        pendingConsentSender = sender
+                                        transientNotice =
+                                            "Verified vault BLAKE3 — confirm system prompt to remove original media file."
+                                    } else {
+                                        transientNotice =
+                                            "Encrypted & verified in vault; original source was not removed."
+                                    }
+                                } else {
+                                    val confirmedAbsent = confirmSourceUriAbsent(
+                                        uri = uri,
+                                        deleteReturnedTrue = deletedDirectly
+                                    )
+                                    if (confirmedAbsent && uiEpoch.get() == startEpoch) {
+                                        StrongHoldBridge.setSourceDeletePending(committedItem.id, pending = false)
+                                        transientNotice =
+                                            "Moved into vault: verified 100% BLAKE3-256 & deleted original source."
+                                    } else {
+                                        transientNotice =
+                                            "Encrypted & verified in vault; original source was not removed."
+                                    }
+                                }
+                            }
+                        } else {
+                            transientNotice =
+                                "Encrypted in vault, but read-back check was interrupted — original source preserved."
+                        }
+                    }
+                }
+
+                val listed = if (uiEpoch.get() == startEpoch) {
                     StrongHoldBridge.listItems(
                         _uiState.value.searchQuery,
                         _uiState.value.selectedCategory
@@ -556,19 +771,34 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
                 } else {
                     null
                 }
-                res to listed
+
+                ImportUiOutcome(
+                    ok = true,
+                    status = listed?.status ?: streamRes.status,
+                    items = listed?.items,
+                    message = transientNotice,
+                    error = null,
+                    mediaConsentSender = pendingConsentSender
+                )
             }
-            if (streamRes.ok) {
+
+            if (uiEpoch.get() != startEpoch) return@launch
+
+            if (uiOutcome.ok) {
                 closeActiveDetailResources()
+                if (uiOutcome.mediaConsentSender != null) {
+                    forensicLifecycle.beginSystemDocumentPickerFlow()
+                }
                 _uiState.update {
                     it.copy(
                         busy = false,
-                        status = listRes?.status ?: streamRes.status ?: it.status,
-                        items = listRes?.items ?: it.items,
+                        status = uiOutcome.status ?: it.status,
+                        items = uiOutcome.items ?: it.items,
                         activeDetail = null,
+                        pendingSourceDeleteIntentSender = uiOutcome.mediaConsentSender,
                         transferProgress = null,
                         transferLabel = null,
-                        transientMessage = "Saved encrypted ${kind.displayLabel.dropLast(1).lowercase()}."
+                        transientMessage = uiOutcome.message
                     )
                 }
             } else {
@@ -577,8 +807,100 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
                         busy = false,
                         transferProgress = null,
                         transferLabel = null,
-                        errorMessage = streamRes.error ?: "Failed to import file."
+                        errorMessage = uiOutcome.error ?: "Failed to import file."
                     )
+                }
+            }
+        }
+    }
+
+    fun onMediaStoreDeleteIntentLaunched() {
+        _uiState.update { it.copy(pendingSourceDeleteIntentSender = null) }
+    }
+
+    fun onMediaStoreDeleteConsentResult(approved: Boolean) {
+        forensicLifecycle.endSystemDocumentPickerFlow()
+        _uiState.update { it.copy(pendingSourceDeleteIntentSender = null) }
+        val req = pendingMediaDelete ?: return
+        pendingMediaDelete = null
+        if (uiEpoch.get() != req.startEpoch) return
+
+        viewModelScope.launch {
+            val (absent, listed) = withContext(Dispatchers.IO + NonCancellable) {
+                val isAbsent = if (approved) {
+                    confirmSourceUriAbsent(req.sourceUri, deleteReturnedTrue = true)
+                } else {
+                    false
+                }
+                if (isAbsent && uiEpoch.get() == req.startEpoch) {
+                    StrongHoldBridge.setSourceDeletePending(req.itemId, pending = false)
+                }
+                val l = if (uiEpoch.get() == req.startEpoch) {
+                    StrongHoldBridge.listItems(
+                        _uiState.value.searchQuery,
+                        _uiState.value.selectedCategory
+                    )
+                } else {
+                    null
+                }
+                isAbsent to l
+            }
+            if (uiEpoch.get() != req.startEpoch) return@launch
+            _uiState.update { st ->
+                st.copy(
+                    items = listed?.items ?: st.items,
+                    status = listed?.status ?: st.status,
+                    transientMessage = if (absent) {
+                        "Moved into vault: verified 100% BLAKE3-256 & deleted original source."
+                    } else {
+                        "Original source was not removed — item marked 'Original source not removed'."
+                    }
+                )
+            }
+        }
+    }
+
+    fun markSourceDeleteResolved(itemId: String) {
+        val startEpoch = uiEpoch.get()
+        viewModelScope.launch {
+            val (updRes, listRes) = withContext(Dispatchers.IO) {
+                val u = StrongHoldBridge.setSourceDeletePending(itemId, pending = false)
+                val l = StrongHoldBridge.listItems(
+                    _uiState.value.searchQuery,
+                    _uiState.value.selectedCategory
+                )
+                u to l
+            }
+            if (uiEpoch.get() != startEpoch) return@launch
+            if (updRes.ok) {
+                val updatedSummary = updRes.item
+                _uiState.update { st ->
+                    val currentDetail = st.activeDetail
+                    val refreshedDetail = if (
+                        updatedSummary != null &&
+                        currentDetail != null &&
+                        currentDetail.summary.id == itemId
+                    ) {
+                        when (currentDetail) {
+                            is ActiveItemDetail.NoteDetail -> currentDetail.copy(summary = updatedSummary)
+                            is ActiveItemDetail.CredentialDetail -> currentDetail.copy(summary = updatedSummary)
+                            is ActiveItemDetail.PhotoDetail -> currentDetail.copy(summary = updatedSummary)
+                            is ActiveItemDetail.DocumentDetail -> currentDetail.copy(summary = updatedSummary)
+                            is ActiveItemDetail.LargeFileDetail -> currentDetail.copy(summary = updatedSummary)
+                        }
+                    } else {
+                        currentDetail
+                    }
+                    st.copy(
+                        items = listRes.items,
+                        status = listRes.status ?: updRes.status ?: st.status,
+                        activeDetail = refreshedDetail,
+                        transientMessage = "Marked original source status as resolved."
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(errorMessage = updRes.error ?: "Unable to update source status.")
                 }
             }
         }
@@ -824,20 +1146,28 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
 
     fun requestStreamExportItem(
         itemId: String,
-        title: String,
+        moveOut: Boolean = false,
         onLaunchCreateDocument: (String) -> Unit
     ) {
-        pendingStreamExportItemId = itemId
-        onLaunchCreateDocument(title.trim().ifEmpty { "stronghold-export.bin" })
+        val summary = _uiState.value.activeDetail?.summary?.takeIf { it.id == itemId }
+            ?: _uiState.value.items.firstOrNull { it.id == itemId }
+        val suggested = CounterForensicTransferPolicy.neutralExportFileName(
+            mimeType = summary?.mimeType,
+            rawTitle = summary?.title.orEmpty()
+        )
+        pendingStreamExport = PendingStreamExportRequest(itemId = itemId, moveOut = moveOut)
+        onLaunchCreateDocument(suggested)
     }
 
     fun cancelPendingStreamExport() {
-        pendingStreamExportItemId = null
+        pendingStreamExport = null
     }
 
     fun exportItemStreamingToUri(targetUri: Uri) {
-        val itemId = pendingStreamExportItemId ?: return
-        pendingStreamExportItemId = null
+        val exportReq = pendingStreamExport ?: return
+        pendingStreamExport = null
+        val itemId = exportReq.itemId
+        val moveOut = exportReq.moveOut
         val startEpoch = uiEpoch.get()
         _uiState.update {
             it.copy(
@@ -845,95 +1175,275 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
                 errorMessage = null,
                 transientMessage = null,
                 transferProgress = 0f,
-                transferLabel = "Preparing decrypted stream export..."
+                transferLabel = if (moveOut) {
+                    "Authenticating vault item before Move Out..."
+                } else {
+                    "Preparing decrypted stream export..."
+                }
             )
         }
         viewModelScope.launch {
+            data class StreamExportOutcome(
+                val bytes: Long,
+                val movedOut: Boolean,
+                val listRes: DispatchResult? = null,
+                val softWarning: String? = null
+            )
+
             val outcome = withContext(Dispatchers.IO) {
-                val metaRes = StrongHoldBridge.getItemMeta(itemId)
-                if (!metaRes.ok || metaRes.item == null) {
-                    return@withContext Result.failure<Pair<String, Long>>(
-                        IllegalStateException(metaRes.error ?: "Unable to read item metadata.")
+                if (moveOut) {
+                    val destFlags = queryDocumentFlags(targetUri)
+                    if (!CounterForensicTransferPolicy.isAllowlistedLocalUri(targetUri, destFlags)) {
+                        withContext(NonCancellable) {
+                            cleanupFailedExportUri(targetUri)
+                        }
+                        return@withContext Result.failure<StreamExportOutcome>(
+                            IllegalStateException(
+                                "Move Out requires local device storage for read-back verification. Use Export Copy for cloud providers."
+                            )
+                        )
+                    }
+                }
+
+                val metaSource = if (moveOut) {
+                    StrongHoldBridge.verifyItemIntegrity(itemId)
+                } else {
+                    StrongHoldBridge.getItemMeta(itemId)
+                }
+                if (!metaSource.ok || metaSource.item == null) {
+                    withContext(NonCancellable) {
+                        cleanupFailedExportUri(targetUri)
+                    }
+                    return@withContext Result.failure<StreamExportOutcome>(
+                        IllegalStateException(metaSource.error ?: "Unable to read or verify vault item.")
                     )
                 }
-                val summary = metaRes.item
-                val chunkCount = metaRes.chunkCount ?: 0
+                val summary = metaSource.item
+                val chunkCount = metaSource.chunkCount ?: 0
                 val totalBytes = summary.sizeBytes
-                var exportedBytes = 0L
+                val expectedRevisionTag = summary.revisionTag
+                val vaultBlake3 = metaSource.blake3Hex
+                if (moveOut && (vaultBlake3.isNullOrEmpty() || expectedRevisionTag.isEmpty())) {
+                    withContext(NonCancellable) {
+                        cleanupFailedExportUri(targetUri)
+                    }
+                    return@withContext Result.failure<StreamExportOutcome>(
+                        IllegalStateException("Unable to capture vault integrity digest for Move Out.")
+                    )
+                }
 
+                var destinationVerifiedComplete = false
                 try {
+                    var exportedBytes = 0L
                     var lockedMidExport = false
-                    val wrote = appContext.contentResolver.openOutputStream(targetUri)?.use { output ->
-                        for (chunkIdx in 0 until chunkCount) {
-                            ensureActive()
-                            if (uiEpoch.get() != startEpoch) {
-                                lockedMidExport = true
-                                break
-                            }
-                            val chunk = StrongHoldBridge.readItemChunkBytes(itemId, chunkIdx)
-                                ?: throw IllegalStateException("AEAD chunk $chunkIdx decryption failed.")
-                            try {
+                    val pfd = openTruncatingWriteDescriptor(targetUri)
+                    if (pfd == null) {
+                        return@withContext Result.failure(
+                            IllegalStateException("Unable to open truncating destination descriptor.")
+                        )
+                    }
+                    pfd.use { descriptor ->
+                        FileOutputStream(descriptor.fileDescriptor).use { output ->
+                            for (chunkIdx in 0 until chunkCount) {
+                                ensureActive()
                                 if (uiEpoch.get() != startEpoch) {
-                                    chunk.fill(0)
                                     lockedMidExport = true
                                     break
                                 }
-                                if (chunk.isNotEmpty()) {
-                                    output.write(chunk)
-                                    exportedBytes += chunk.size
+                                val chunk = StrongHoldBridge.readItemChunkBytes(itemId, chunkIdx)
+                                    ?: throw IllegalStateException("AEAD chunk $chunkIdx decryption failed.")
+                                try {
+                                    if (uiEpoch.get() != startEpoch) {
+                                        lockedMidExport = true
+                                        break
+                                    }
+                                    if (chunk.isNotEmpty()) {
+                                        output.write(chunk)
+                                        exportedBytes += chunk.size
+                                    }
+                                } finally {
+                                    chunk.fill(0)
                                 }
-                            } finally {
-                                chunk.fill(0)
-                            }
-                            val progress = if (totalBytes > 0L) {
-                                (exportedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
-                            } else {
-                                1f
-                            }
-                            val label = if (totalBytes > 0L) {
-                                "Decrypting & exporting ${formatTransferBytes(exportedBytes)} / ${formatTransferBytes(totalBytes)}..."
-                            } else {
-                                "Decrypting & exporting ${formatTransferBytes(exportedBytes)}..."
-                            }
-                            if (uiEpoch.get() == startEpoch) {
-                                _uiState.update { st ->
-                                    st.copy(transferProgress = progress, transferLabel = label)
+                                val progress = if (totalBytes > 0L) {
+                                    (exportedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                                } else {
+                                    1f
                                 }
+                                val label = if (totalBytes > 0L) {
+                                    "Decrypting & exporting ${formatTransferBytes(exportedBytes)} / ${formatTransferBytes(totalBytes)}..."
+                                } else {
+                                    "Decrypting & exporting ${formatTransferBytes(exportedBytes)}..."
+                                }
+                                if (uiEpoch.get() == startEpoch) {
+                                    _uiState.update { st ->
+                                        st.copy(transferProgress = progress, transferLabel = label)
+                                    }
+                                }
+                            }
+                            if (!lockedMidExport) {
+                                output.flush()
+                                runCatching { Os.fsync(descriptor.fileDescriptor) }
                             }
                         }
-                        if (!lockedMidExport) {
-                            output.flush()
-                        }
-                        true
-                    } ?: false
-
-                    if (lockedMidExport) {
-                        Result.failure(IllegalStateException("Vault locked during streaming export."))
-                    } else if (!wrote) {
-                        Result.failure(IllegalStateException("Unable to open destination file stream."))
-                    } else {
-                        Result.success(summary.title to exportedBytes)
                     }
+
+                    if (lockedMidExport || uiEpoch.get() != startEpoch) {
+                        return@withContext Result.failure(
+                            IllegalStateException("Vault locked during streaming export.")
+                        )
+                    }
+                    if (exportedBytes != totalBytes) {
+                        return@withContext Result.failure(
+                            IllegalStateException("Exported byte length ($exportedBytes B) did not match item size ($totalBytes B).")
+                        )
+                    }
+
+                    if (!moveOut) {
+                        destinationVerifiedComplete = true
+                        return@withContext Result.success(
+                            StreamExportOutcome(bytes = exportedBytes, movedOut = false)
+                        )
+                    }
+
+                    // A8 Mandatory Destination Read-Back Proof (100% BLAKE3-256 via handle-indexed JNI)
+                    _uiState.update { st ->
+                        if (uiEpoch.get() != startEpoch) st
+                        else st.copy(
+                            transferProgress = 0f,
+                            transferLabel = "Verifying destination read-back (100% BLAKE3-256) before shredding vault copy..."
+                        )
+                    }
+                    val hasherHandle = StrongHoldBridge.blake3New()
+                    if (hasherHandle == 0L) {
+                        return@withContext Result.failure(
+                            IllegalStateException("Unable to allocate native BLAKE3 verification handle.")
+                        )
+                    }
+                    val readBuf = ByteArray(STREAM_IO_BUFFER_BYTES)
+                    var destBytes = 0L
+                    val destBlake3: String?
+                    try {
+                        val readStream = appContext.contentResolver.openInputStream(targetUri)
+                            ?: return@withContext Result.failure(
+                                IllegalStateException("Unable to re-open destination file for read-back verification.")
+                            )
+                        readStream.use { input ->
+                            while (true) {
+                                ensureActive()
+                                if (uiEpoch.get() != startEpoch) {
+                                    return@withContext Result.failure(
+                                        IllegalStateException("Vault locked during Move Out destination verification.")
+                                    )
+                                }
+                                val n = input.read(readBuf)
+                                if (n < 0) break
+                                if (n == 0) continue
+                                if (!StrongHoldBridge.blake3Update(hasherHandle, readBuf, n)) {
+                                    return@withContext Result.failure(
+                                        IllegalStateException("Native BLAKE3 destination update failed.")
+                                    )
+                                }
+                                destBytes += n
+                                if (totalBytes > 0L && uiEpoch.get() == startEpoch) {
+                                    val pct = (destBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                                    _uiState.update { st ->
+                                        st.copy(
+                                            transferProgress = pct,
+                                            transferLabel = "Verifying destination ${formatTransferBytes(destBytes)} / ${formatTransferBytes(totalBytes)}..."
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        destBlake3 = StrongHoldBridge.blake3Finalize(hasherHandle)
+                    } finally {
+                        readBuf.fill(0)
+                        StrongHoldBridge.blake3Free(hasherHandle)
+                    }
+
+                    if (destBytes != totalBytes || destBlake3 == null || destBlake3 != vaultBlake3) {
+                        return@withContext Result.failure(
+                            IllegalStateException("Destination read-back BLAKE3 or size mismatch; vault copy preserved.")
+                        )
+                    }
+
+                    // Destination copy is 100% verified on disk — from here onward NEVER delete `targetUri`!
+                    destinationVerifiedComplete = true
+
+                    if (uiEpoch.get() != startEpoch) {
+                        return@withContext Result.success(
+                            StreamExportOutcome(
+                                bytes = exportedBytes,
+                                movedOut = false,
+                                softWarning = "Exported file verified, but vault locked before shred — both copies retained safely."
+                            )
+                        )
+                    }
+
+                    val delRes = StrongHoldBridge.deleteItemIfUnchanged(itemId, expectedRevisionTag)
+                    if (!delRes.ok) {
+                        return@withContext Result.success(
+                            StreamExportOutcome(
+                                bytes = exportedBytes,
+                                movedOut = false,
+                                softWarning = "Exported file verified, but item changed before shred — both copies retained safely."
+                            )
+                        )
+                    }
+
+                    val listed = StrongHoldBridge.listItems(
+                        _uiState.value.searchQuery,
+                        _uiState.value.selectedCategory
+                    )
+                    Result.success(
+                        StreamExportOutcome(
+                            bytes = exportedBytes,
+                            movedOut = true,
+                            listRes = listed
+                        )
+                    )
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (_: OutOfMemoryError) {
                     Result.failure(IllegalStateException("Out of memory during streaming export."))
                 } catch (e: Exception) {
                     Result.failure(e)
+                } finally {
+                    if (!destinationVerifiedComplete) {
+                        withContext(NonCancellable) {
+                            cleanupFailedExportUri(targetUri)
+                        }
+                    }
                 }
             }
 
             if (uiEpoch.get() != startEpoch) return@launch
 
-            _uiState.update { st ->
-                outcome.fold(
-                    onSuccess = { (title, bytes) ->
+            outcome.fold(
+                onSuccess = { res ->
+                    if (res.movedOut) {
+                        closeActiveDetailResources()
+                    }
+                    _uiState.update { st ->
                         st.copy(
                             busy = false,
+                            activeDetail = if (res.movedOut) null else st.activeDetail,
+                            items = res.listRes?.items ?: st.items,
+                            status = res.listRes?.status ?: st.status,
                             transferProgress = null,
                             transferLabel = null,
-                            transientMessage = "Stream-exported $title (${formatTransferBytes(bytes)}) with <= 4 MiB RAM."
+                            transientMessage = when {
+                                res.softWarning != null -> res.softWarning
+                                res.movedOut ->
+                                    "Moved out (${CounterForensicTransferPolicy.formatSummarySize(res.bytes)}): verified destination BLAKE3 & shredded vault copy."
+                                else ->
+                                    "Exported verified copy (${CounterForensicTransferPolicy.formatSummarySize(res.bytes)}) with <= 4 MiB RAM."
+                            }
                         )
-                    },
-                    onFailure = { err ->
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update { st ->
                         st.copy(
                             busy = false,
                             transferProgress = null,
@@ -941,8 +1451,8 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
                             errorMessage = err.message ?: "Streaming export failed."
                         )
                     }
-                )
-            }
+                }
+            )
         }
     }
 
@@ -1101,22 +1611,38 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
 
     fun writePendingExportToUri(targetUri: Uri) {
         val bytes = _uiState.value.pendingExportBytes ?: return
+        val startEpoch = uiEpoch.get()
         _uiState.update { it.copy(busy = true) }
         viewModelScope.launch {
             val ok = withContext(Dispatchers.IO) {
+                var verifiedWrite = false
                 try {
-                    appContext.contentResolver.openOutputStream(targetUri)?.use { out ->
-                        out.write(bytes)
-                        out.flush()
-                    } != null
+                    val pfd = openTruncatingWriteDescriptor(targetUri)
+                    if (pfd != null && uiEpoch.get() == startEpoch) {
+                        pfd.use { descriptor ->
+                            FileOutputStream(descriptor.fileDescriptor).use { out ->
+                                out.write(bytes)
+                                out.flush()
+                                runCatching { Os.fsync(descriptor.fileDescriptor) }
+                            }
+                        }
+                        verifiedWrite = (uiEpoch.get() == startEpoch)
+                    }
+                    verifiedWrite
                 } catch (_: OutOfMemoryError) {
                     false
                 } catch (_: Exception) {
                     false
                 } finally {
                     bytes.fill(0)
+                    if (!verifiedWrite) {
+                        withContext(NonCancellable) {
+                            cleanupFailedExportUri(targetUri)
+                        }
+                    }
                 }
             }
+            if (uiEpoch.get() != startEpoch) return@launch
             _uiState.update {
                 it.copy(
                     busy = false,
@@ -1173,6 +1699,7 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     override fun onCleared() {
+        forensicLifecycle.stop()
         closeActiveDetailResources()
         scrubClipboardImmediate()
         super.onCleared()
@@ -1201,15 +1728,82 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { it.copy(clipboardCountdownSec = 0) }
     }
 
-    private fun queryUriMetadata(uri: Uri): Triple<String, String, Long> {
+    private fun openTruncatingWriteDescriptor(uri: Uri) =
+        runCatching { appContext.contentResolver.openFileDescriptor(uri, "rwt") }.getOrNull()
+            ?: runCatching { appContext.contentResolver.openFileDescriptor(uri, "wt") }.getOrNull()
+
+    private fun cleanupFailedExportUri(uri: Uri) {
+        val unlinked = runCatching {
+            DocumentsContract.deleteDocument(appContext.contentResolver, uri)
+        }.getOrDefault(false)
+        if (!unlinked) {
+            runCatching {
+                appContext.contentResolver.openFileDescriptor(uri, "wt")?.use { pfd ->
+                    runCatching { Os.ftruncate(pfd.fileDescriptor, 0L) }
+                    runCatching { Os.fsync(pfd.fileDescriptor) }
+                }
+            }
+        }
+    }
+
+    private fun queryDocumentFlags(uri: Uri): Int {
+        var flags = 0
+        runCatching {
+            appContext.contentResolver.query(
+                uri,
+                arrayOf(DocumentsContract.Document.COLUMN_FLAGS),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_FLAGS)
+                    if (idx >= 0 && !cursor.isNull(idx)) {
+                        flags = cursor.getInt(idx)
+                    }
+                }
+            }
+        }
+        return flags
+    }
+
+    private fun confirmSourceUriAbsent(uri: Uri, deleteReturnedTrue: Boolean): Boolean {
+        return try {
+            val cursor = appContext.contentResolver.query(
+                uri,
+                arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID),
+                null,
+                null,
+                null
+            )
+            cursor?.use { c -> !c.moveToFirst() } ?: deleteReturnedTrue
+        } catch (_: FileNotFoundException) {
+            deleteReturnedTrue
+        } catch (_: SecurityException) {
+            deleteReturnedTrue
+        } catch (_: IllegalArgumentException) {
+            deleteReturnedTrue
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun queryPreReadUriMetadata(uri: Uri): PreReadUriMetadata {
         val resolver = appContext.contentResolver
         val mime = resolver.getType(uri) ?: "application/octet-stream"
         var displayName = "imported_file"
-        var declaredSize = -1L
+        var declaredSize: Long? = null
+        var lastModified: Long? = null
+        var flags = 0
         runCatching {
             resolver.query(
                 uri,
-                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                arrayOf(
+                    OpenableColumns.DISPLAY_NAME,
+                    OpenableColumns.SIZE,
+                    DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+                    DocumentsContract.Document.COLUMN_FLAGS
+                ),
                 null,
                 null,
                 null
@@ -1217,68 +1811,133 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
                 if (cursor.moveToFirst()) {
                     val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                     val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    val modIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                    val flagsIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_FLAGS)
                     if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
                         displayName = cursor.getString(nameIdx)
                     }
                     if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
-                        declaredSize = cursor.getLong(sizeIdx)
+                        val sz = cursor.getLong(sizeIdx)
+                        if (sz >= 0L) declaredSize = sz
+                    }
+                    if (modIdx >= 0 && !cursor.isNull(modIdx)) {
+                        lastModified = cursor.getLong(modIdx)
+                    }
+                    if (flagsIdx >= 0 && !cursor.isNull(flagsIdx)) {
+                        flags = cursor.getInt(flagsIdx)
                     }
                 }
             }
         }
-        return Triple(displayName, mime, declaredSize)
+        return PreReadUriMetadata(
+            displayName = displayName,
+            mimeType = mime,
+            declaredSize = declaredSize,
+            preLastModified = lastModified,
+            documentFlags = flags
+        )
+    }
+
+    private fun queryPostReadSizeAndModified(uri: Uri): Pair<Long?, Long?> {
+        var postSize: Long? = null
+        var postMod: Long? = null
+        runCatching {
+            appContext.contentResolver.query(
+                uri,
+                arrayOf(
+                    OpenableColumns.SIZE,
+                    DocumentsContract.Document.COLUMN_LAST_MODIFIED
+                ),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    val modIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        val sz = cursor.getLong(sizeIdx)
+                        if (sz >= 0L) postSize = sz
+                    }
+                    if (modIdx >= 0 && !cursor.isNull(modIdx)) {
+                        postMod = cursor.getLong(modIdx)
+                    }
+                }
+            }
+        }
+        return postSize to postMod
     }
 
     private suspend fun streamUriIntoEngine(
         uri: Uri,
         kind: VaultItemKind,
-        lockedQuickDrop: Boolean
-    ): DispatchResult = kotlinx.coroutines.coroutineScope {
+        lockedQuickDrop: Boolean,
+        moveRequested: Boolean
+    ): StreamImportOutcome = kotlinx.coroutines.coroutineScope {
         val photoCapMsg =
             "Photos with automatic RAM EXIF stripping are capped at 64 MiB — import larger raw media via File (up to 2 GiB)."
-        val (displayName, resolvedMime, declaredSize) = queryUriMetadata(uri)
+        val preMeta = queryPreReadUriMetadata(uri)
+        val declaredSize = preMeta.declaredSize ?: -1L
 
         if (kind == VaultItemKind.PHOTO && declaredSize > MAX_PHOTO_EXIF_BYTES) {
-            return@coroutineScope DispatchResult(ok = false, error = photoCapMsg)
-        }
-        if (declaredSize > MAX_STREAM_FILE_BYTES) {
-            return@coroutineScope DispatchResult(
-                ok = false,
-                error = "Selected file exceeds the 2 GiB (2,048 MiB) item limit."
+            return@coroutineScope StreamImportOutcome(
+                dispatch = DispatchResult(ok = false, error = photoCapMsg)
             )
         }
+        if (declaredSize > MAX_STREAM_FILE_BYTES) {
+            return@coroutineScope StreamImportOutcome(
+                dispatch = DispatchResult(
+                    ok = false,
+                    error = "Selected file exceeds the 2 GiB (2,048 MiB) item limit."
+                )
+            )
+        }
+
+        val effectiveMove = CounterForensicTransferPolicy.isMoveIntoVaultEligible(
+            moveToggleEnabled = moveRequested,
+            lockedQuickDrop = lockedQuickDrop,
+            kind = kind,
+            scheme = uri.scheme,
+            authority = uri.authority,
+            documentFlags = preMeta.documentFlags
+        )
+        val downgradedNonLocalMove =
+            moveRequested && !lockedQuickDrop && kind == VaultItemKind.DOCUMENT && !effectiveMove
 
         val subtitle = when {
             lockedQuickDrop && kind == VaultItemKind.PHOTO -> "EXIF-Stripped PQ Quick-Drop"
             lockedQuickDrop -> "PQ Quick-Drop File"
             kind == VaultItemKind.PHOTO -> "RAM EXIF/GPS Stripped"
-            else -> resolvedMime
+            else -> preMeta.mimeType
         }
 
         val beginRes = if (lockedQuickDrop) {
             StrongHoldBridge.quickDropStreamBegin(
                 kind = kind,
-                title = displayName,
+                title = preMeta.displayName,
                 subtitle = subtitle,
                 tags = listOf("quick-drop"),
-                mimeType = resolvedMime
+                mimeType = preMeta.mimeType
             )
         } else {
             StrongHoldBridge.streamPutBegin(
                 id = null,
                 kind = kind,
-                title = displayName,
+                title = preMeta.displayName,
                 subtitle = subtitle,
                 tags = emptyList(),
-                mimeType = resolvedMime
+                mimeType = preMeta.mimeType,
+                sourceDeletePending = effectiveMove
             )
         }
 
         val streamId = beginRes.streamId
         if (!beginRes.ok || streamId.isNullOrEmpty()) {
-            return@coroutineScope DispatchResult(
-                ok = false,
-                error = beginRes.error ?: "Failed to initialize encrypted upload stream."
+            return@coroutineScope StreamImportOutcome(
+                dispatch = DispatchResult(
+                    ok = false,
+                    error = beginRes.error ?: "Failed to initialize encrypted upload stream."
+                )
             )
         }
 
@@ -1289,14 +1948,16 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
             if (inputStream == null) {
                 StrongHoldBridge.streamAbort(streamId)
                 finished = true
-                return@coroutineScope DispatchResult(
-                    ok = false,
-                    error = "Unable to open selected content URI."
+                return@coroutineScope StreamImportOutcome(
+                    dispatch = DispatchResult(
+                        ok = false,
+                        error = "Unable to open selected content URI."
+                    )
                 )
             }
 
+            var streamedBytes = 0L
             inputStream.use { input ->
-                var streamedBytes = 0L
                 while (true) {
                     ensureActive()
                     val n = input.read(buf)
@@ -1307,14 +1968,18 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
                     if (kind == VaultItemKind.PHOTO && streamedBytes > MAX_PHOTO_EXIF_BYTES) {
                         StrongHoldBridge.streamAbort(streamId)
                         finished = true
-                        return@coroutineScope DispatchResult(ok = false, error = photoCapMsg)
+                        return@coroutineScope StreamImportOutcome(
+                            dispatch = DispatchResult(ok = false, error = photoCapMsg)
+                        )
                     }
                     if (streamedBytes > MAX_STREAM_FILE_BYTES) {
                         StrongHoldBridge.streamAbort(streamId)
                         finished = true
-                        return@coroutineScope DispatchResult(
-                            ok = false,
-                            error = "Selected file exceeds the 2 GiB (2,048 MiB) item limit."
+                        return@coroutineScope StreamImportOutcome(
+                            dispatch = DispatchResult(
+                                ok = false,
+                                error = "Selected file exceeds the 2 GiB (2,048 MiB) item limit."
+                            )
                         )
                     }
 
@@ -1322,7 +1987,7 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
                     if (!chunkRes.ok) {
                         StrongHoldBridge.streamAbort(streamId)
                         finished = true
-                        return@coroutineScope chunkRes
+                        return@coroutineScope StreamImportOutcome(dispatch = chunkRes)
                     }
 
                     val pct = if (declaredSize > 0L) {
@@ -1341,10 +2006,33 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
                 }
             }
 
+            // A1: Verify streamed length == declaredSize and stable (SIZE, COLUMN_LAST_MODIFIED) BEFORE StreamFinish!
+            val (postSize, postLastModified) = queryPostReadSizeAndModified(uri)
+            val stabilityError = CounterForensicTransferPolicy.validateStreamImportStability(
+                declaredSize = preMeta.declaredSize,
+                preLastModified = preMeta.preLastModified,
+                streamedBytes = streamedBytes,
+                postSize = postSize,
+                postLastModified = postLastModified
+            )
+            if (stabilityError != null) {
+                StrongHoldBridge.streamAbort(streamId)
+                finished = true
+                return@coroutineScope StreamImportOutcome(
+                    dispatch = DispatchResult(ok = false, error = stabilityError)
+                )
+            }
+
             val finRes = StrongHoldBridge.streamFinish(streamId)
             finished = true
-            finRes
-        } catch (e: kotlinx.coroutines.CancellationException) {
+            StreamImportOutcome(
+                dispatch = finRes,
+                streamedBytes = streamedBytes,
+                effectiveMove = effectiveMove,
+                downgradedNonLocalMove = downgradedNonLocalMove,
+                documentFlags = preMeta.documentFlags
+            )
+        } catch (e: CancellationException) {
             if (!finished) {
                 runCatching { StrongHoldBridge.streamAbort(streamId) }
             }
@@ -1353,23 +2041,23 @@ class StrongHoldViewModel(application: Application) : AndroidViewModel(applicati
             if (!finished) {
                 runCatching { StrongHoldBridge.streamAbort(streamId) }
             }
-            DispatchResult(ok = false, error = "Out of memory during streaming encryption.")
+            StreamImportOutcome(
+                dispatch = DispatchResult(ok = false, error = "Out of memory during streaming encryption.")
+            )
         } catch (e: Exception) {
             if (!finished) {
                 runCatching { StrongHoldBridge.streamAbort(streamId) }
             }
-            DispatchResult(ok = false, error = e.message ?: "Streaming encryption failed.")
+            StreamImportOutcome(
+                dispatch = DispatchResult(ok = false, error = e.message ?: "Streaming encryption failed.")
+            )
         } finally {
             buf.fill(0)
         }
     }
 
-    private fun formatTransferBytes(bytes: Long): String = when {
-        bytes < 1024L -> "$bytes B"
-        bytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KiB", bytes / 1024.0)
-        bytes < 1024L * 1024L * 1024L -> String.format(Locale.US, "%.1f MiB", bytes / (1024.0 * 1024.0))
-        else -> String.format(Locale.US, "%.2f GiB", bytes / (1024.0 * 1024.0 * 1024.0))
-    }
+    private fun formatTransferBytes(bytes: Long): String =
+        CounterForensicTransferPolicy.formatSummarySize(bytes)
 
     private fun readUriIntoRam(uri: Uri): Triple<String, String, ByteArray>? {
         return try {

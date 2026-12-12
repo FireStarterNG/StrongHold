@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -50,6 +51,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -71,6 +73,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.stronghold.vault.ActiveItemDetail
+import org.stronghold.vault.CounterForensicTransferPolicy
 import org.stronghold.vault.CredentialPayload
 import org.stronghold.vault.StrongHoldUiState
 import org.stronghold.vault.VaultItemKind
@@ -82,6 +85,8 @@ fun VaultHomeScreen(
     state: StrongHoldUiState,
     onLockNow: () -> Unit,
     onSearchAndFilter: (query: String, category: VaultItemKind?) -> Unit,
+    onToggleMoveIntoVault: (enabled: Boolean) -> Unit,
+    onMarkSourceDeleteResolved: (itemId: String) -> Unit,
     onOpenItem: (itemId: String) -> Unit,
     onCloseDetail: () -> Unit,
     onSaveNote: (id: String?, title: String, subtitle: String, tagsCsv: String, body: String) -> Unit,
@@ -91,7 +96,8 @@ fun VaultHomeScreen(
     onDeleteItem: (id: String) -> Unit,
     onSelectPdfPage: (pageIndex: Int) -> Unit,
     onVerifyLargeItemIntegrity: (itemId: String) -> Unit,
-    onStreamExportItem: (itemId: String, title: String) -> Unit,
+    onStreamExportItem: (itemId: String) -> Unit,
+    onMoveOutItem: (itemId: String) -> Unit,
     onCopySensitive: (label: String, secret: String) -> Unit,
     onCopyPublic: (label: String, text: String) -> Unit,
     onExportShvault: (singleItemId: String?, recipientPubKeyB64: String?, exportPassphrase: String?) -> Unit,
@@ -102,6 +108,7 @@ fun VaultHomeScreen(
     var showNewCredentialDialog by remember { mutableStateOf(false) }
     var showShvaultSheet by remember { mutableStateOf(false) }
     var shvaultSingleItemId by remember { mutableStateOf<String?>(null) }
+    var pendingMoveOutConfirmItemId by remember { mutableStateOf<String?>(null) }
 
     Scaffold(
         topBar = {
@@ -297,6 +304,38 @@ fun VaultHomeScreen(
                 }
             }
 
+            // A7: Verified "Move Into Vault" Toggle (ON by default for unlocked File/Video imports)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Move into vault (verify & delete original)",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Local Files/Videos only (100% BLAKE3 verified first; Photos & Quick-Drop copy only)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(
+                        checked = state.moveIntoVaultEnabled,
+                        onCheckedChange = onToggleMoveIntoVault
+                    )
+                }
+            }
+
             if (state.items.isEmpty()) {
                 Box(
                     modifier = Modifier
@@ -358,6 +397,7 @@ fun VaultHomeScreen(
             NoteDetailSheet(
                 detail = detail,
                 onDismiss = onCloseDetail,
+                onMarkSourceResolved = { onMarkSourceDeleteResolved(detail.summary.id) },
                 onSave = { title, sub, tags, body ->
                     onSaveNote(detail.summary.id, title, sub, tags, body)
                 },
@@ -373,6 +413,7 @@ fun VaultHomeScreen(
             CredentialDetailSheet(
                 detail = detail,
                 onDismiss = onCloseDetail,
+                onMarkSourceResolved = { onMarkSourceDeleteResolved(detail.summary.id) },
                 onCopySensitive = onCopySensitive,
                 onSave = { title, tags, cred ->
                     onSaveCredential(detail.summary.id, title, tags, cred)
@@ -389,9 +430,13 @@ fun VaultHomeScreen(
             PhotoDetailSheet(
                 detail = detail,
                 onDismiss = onCloseDetail,
+                onMarkSourceResolved = { onMarkSourceDeleteResolved(detail.summary.id) },
                 onStreamExport = {
                     onCloseDetail()
-                    onStreamExportItem(detail.summary.id, detail.summary.title)
+                    onStreamExportItem(detail.summary.id)
+                },
+                onMoveOut = {
+                    pendingMoveOutConfirmItemId = detail.summary.id
                 },
                 onExportSingle = {
                     onCloseDetail()
@@ -405,10 +450,14 @@ fun VaultHomeScreen(
             DocumentDetailSheet(
                 detail = detail,
                 onDismiss = onCloseDetail,
+                onMarkSourceResolved = { onMarkSourceDeleteResolved(detail.summary.id) },
                 onSelectPdfPage = onSelectPdfPage,
                 onStreamExport = {
                     onCloseDetail()
-                    onStreamExportItem(detail.summary.id, detail.summary.title)
+                    onStreamExportItem(detail.summary.id)
+                },
+                onMoveOut = {
+                    pendingMoveOutConfirmItemId = detail.summary.id
                 },
                 onExportSingle = {
                     onCloseDetail()
@@ -422,16 +471,49 @@ fun VaultHomeScreen(
             LargeFileDetailSheet(
                 detail = detail,
                 onDismiss = onCloseDetail,
+                onMarkSourceResolved = { onMarkSourceDeleteResolved(detail.summary.id) },
                 onVerifyIntegrity = { onVerifyLargeItemIntegrity(detail.summary.id) },
                 onCopyPublic = onCopyPublic,
                 onStreamExport = {
                     onCloseDetail()
-                    onStreamExportItem(detail.summary.id, detail.summary.title)
+                    onStreamExportItem(detail.summary.id)
+                },
+                onMoveOut = {
+                    pendingMoveOutConfirmItemId = detail.summary.id
                 },
                 onDelete = { onDeleteItem(detail.summary.id) }
             )
         }
         null -> Unit
+    }
+
+    val confirmMoveOutId = pendingMoveOutConfirmItemId
+    if (confirmMoveOutId != null) {
+        AlertDialog(
+            onDismissRequest = { pendingMoveOutConfirmItemId = null },
+            title = { Text("Move Out (Export & Shred Vault Copy)?") },
+            text = {
+                Text(
+                    "StrongHold will export a decrypted copy to local device storage, re-open the destination file to verify 100% of written bytes with BLAKE3-256, and only then cryptographically shred the vault item. Cloud destinations are rejected (use Export Copy instead)."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingMoveOutConfirmItemId = null
+                        onCloseDetail()
+                        onMoveOutItem(confirmMoveOutId)
+                    }
+                ) {
+                    Text("Choose Destination & Move Out")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingMoveOutConfirmItemId = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 
     if (showShvaultSheet) {
@@ -506,6 +588,16 @@ private fun VaultItemCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                if (item.sourceDeletePending) {
+                    Text(
+                        text = "Original source not removed",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.error,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
                 if (item.tags.isNotEmpty()) {
                     Text(
                         text = item.tags.joinToString("  ") { "#$it" },
@@ -686,11 +778,51 @@ private fun CredentialEditorDialog(
     )
 }
 
+@Composable
+private fun SourceDeletePendingBanner(
+    onMarkResolved: () -> Unit
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Warning,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onErrorContainer
+                )
+                Text(
+                    text = "Original source not removed",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onErrorContainer
+                )
+            }
+            TextButton(onClick = onMarkResolved) {
+                Text("Mark resolved", color = MaterialTheme.colorScheme.onErrorContainer)
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun NoteDetailSheet(
     detail: ActiveItemDetail.NoteDetail,
     onDismiss: () -> Unit,
+    onMarkSourceResolved: () -> Unit,
     onSave: (title: String, subtitle: String, tagsCsv: String, body: String) -> Unit,
     onExportSingle: () -> Unit,
     onDelete: () -> Unit
@@ -723,6 +855,9 @@ private fun NoteDetailSheet(
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold
             )
+            if (detail.summary.sourceDeletePending) {
+                SourceDeletePendingBanner(onMarkResolved = onMarkSourceResolved)
+            }
             if (detail.summary.subtitle.isNotBlank()) {
                 Text(
                     text = detail.summary.subtitle,
@@ -770,6 +905,7 @@ private fun NoteDetailSheet(
 private fun CredentialDetailSheet(
     detail: ActiveItemDetail.CredentialDetail,
     onDismiss: () -> Unit,
+    onMarkSourceResolved: () -> Unit,
     onCopySensitive: (label: String, secret: String) -> Unit,
     onSave: (title: String, tagsCsv: String, cred: CredentialPayload) -> Unit,
     onExportSingle: () -> Unit,
@@ -804,6 +940,9 @@ private fun CredentialDetailSheet(
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold
             )
+            if (detail.summary.sourceDeletePending) {
+                SourceDeletePendingBanner(onMarkResolved = onMarkSourceResolved)
+            }
 
             if (detail.credential.username.isNotBlank()) {
                 Card(modifier = Modifier.fillMaxWidth()) {
@@ -897,7 +1036,9 @@ private fun CredentialDetailSheet(
 private fun PhotoDetailSheet(
     detail: ActiveItemDetail.PhotoDetail,
     onDismiss: () -> Unit,
+    onMarkSourceResolved: () -> Unit,
     onStreamExport: () -> Unit,
+    onMoveOut: () -> Unit,
     onExportSingle: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -914,10 +1055,13 @@ private fun PhotoDetailSheet(
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold
             )
+            if (detail.summary.sourceDeletePending) {
+                SourceDeletePendingBanner(onMarkResolved = onMarkSourceResolved)
+            }
             AssistChip(
                 onClick = {},
                 label = {
-                    Text("100% EXIF/GPS/XMP Stripped in Rust RAM • ${formatByteCount(detail.byteLength.toLong())} • 0 Temp Files")
+                    Text("100% EXIF/GPS/XMP Stripped in Rust RAM • ${formatDetailByteCount(detail.byteLength.toLong())} • 0 Temp Files")
                 }
             )
 
@@ -946,7 +1090,7 @@ private fun PhotoDetailSheet(
                 FilledTonalButton(onClick = onStreamExport, modifier = Modifier.weight(1f)) {
                     Icon(Icons.Default.Download, contentDescription = null)
                     Spacer(Modifier.width(4.dp))
-                    Text("Save File")
+                    Text("Export Copy")
                 }
                 OutlinedButton(onClick = onExportSingle, modifier = Modifier.weight(1f)) {
                     Text(".shvault")
@@ -960,6 +1104,12 @@ private fun PhotoDetailSheet(
                     Icon(Icons.Default.Delete, contentDescription = "Shred")
                 }
             }
+            OutlinedButton(
+                onClick = onMoveOut,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Move Out (Export & Shred Vault Copy)")
+            }
             Spacer(Modifier.height(20.dp))
         }
     }
@@ -970,8 +1120,10 @@ private fun PhotoDetailSheet(
 private fun DocumentDetailSheet(
     detail: ActiveItemDetail.DocumentDetail,
     onDismiss: () -> Unit,
+    onMarkSourceResolved: () -> Unit,
     onSelectPdfPage: (Int) -> Unit,
     onStreamExport: () -> Unit,
+    onMoveOut: () -> Unit,
     onExportSingle: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -988,8 +1140,11 @@ private fun DocumentDetailSheet(
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold
             )
+            if (detail.summary.sourceDeletePending) {
+                SourceDeletePendingBanner(onMarkResolved = onMarkSourceResolved)
+            }
             Text(
-                text = "${detail.summary.mimeType} • ${formatByteCount(detail.summary.sizeBytes)} • In-RAM memfd Viewer (0 Flash Temp Files)",
+                text = "${detail.summary.mimeType} • ${formatDetailByteCount(detail.summary.sizeBytes)} • In-RAM memfd Viewer (0 Flash Temp Files)",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.primary
             )
@@ -1048,7 +1203,7 @@ private fun DocumentDetailSheet(
                 FilledTonalButton(onClick = onStreamExport, modifier = Modifier.weight(1f)) {
                     Icon(Icons.Default.Download, contentDescription = null)
                     Spacer(Modifier.width(4.dp))
-                    Text("Save File")
+                    Text("Export Copy")
                 }
                 OutlinedButton(onClick = onExportSingle, modifier = Modifier.weight(1f)) {
                     Text(".shvault")
@@ -1062,6 +1217,12 @@ private fun DocumentDetailSheet(
                     Icon(Icons.Default.Delete, contentDescription = "Shred")
                 }
             }
+            OutlinedButton(
+                onClick = onMoveOut,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Move Out (Export & Shred Vault Copy)")
+            }
             Spacer(Modifier.height(20.dp))
         }
     }
@@ -1072,9 +1233,11 @@ private fun DocumentDetailSheet(
 private fun LargeFileDetailSheet(
     detail: ActiveItemDetail.LargeFileDetail,
     onDismiss: () -> Unit,
+    onMarkSourceResolved: () -> Unit,
     onVerifyIntegrity: () -> Unit,
     onCopyPublic: (label: String, text: String) -> Unit,
     onStreamExport: () -> Unit,
+    onMoveOut: () -> Unit,
     onDelete: () -> Unit
 ) {
     ModalBottomSheet(onDismissRequest = onDismiss) {
@@ -1090,8 +1253,11 @@ private fun LargeFileDetailSheet(
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold
             )
+            if (detail.summary.sourceDeletePending) {
+                SourceDeletePendingBanner(onMarkResolved = onMarkSourceResolved)
+            }
             Text(
-                text = "${detail.summary.mimeType} • ${formatByteCount(detail.summary.sizeBytes)} • ${detail.chunkCount} × 4 MiB XChaCha20-Poly1305 Blocks",
+                text = "${detail.summary.mimeType} • ${formatDetailByteCount(detail.summary.sizeBytes)} • ${detail.chunkCount} × 4 MiB XChaCha20-Poly1305 Blocks",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.primary
             )
@@ -1172,7 +1338,7 @@ private fun LargeFileDetailSheet(
                 Button(onClick = onStreamExport, modifier = Modifier.weight(1f)) {
                     Icon(Icons.Default.Download, contentDescription = null)
                     Spacer(Modifier.width(6.dp))
-                    Text("Stream-Export File")
+                    Text("Export Copy")
                 }
                 OutlinedButton(
                     onClick = onDelete,
@@ -1184,6 +1350,12 @@ private fun LargeFileDetailSheet(
                     Spacer(Modifier.width(4.dp))
                     Text("Shred")
                 }
+            }
+            OutlinedButton(
+                onClick = onMoveOut,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Move Out (Export & Shred Vault Copy)")
             }
             Spacer(Modifier.height(20.dp))
         }
@@ -1344,9 +1516,8 @@ private fun PqDeadDropSheet(
     }
 }
 
-private fun formatByteCount(bytes: Long): String = when {
-    bytes < 1024L -> "$bytes B"
-    bytes < 1024L * 1024L -> "%.1f KiB".format(bytes / 1024.0)
-    bytes < 1024L * 1024L * 1024L -> "%.2f MiB".format(bytes / (1024.0 * 1024.0))
-    else -> "%.2f GiB".format(bytes / (1024.0 * 1024.0 * 1024.0))
-}
+private fun formatByteCount(bytes: Long): String =
+    CounterForensicTransferPolicy.formatSummarySize(bytes)
+
+private fun formatDetailByteCount(bytes: Long): String =
+    CounterForensicTransferPolicy.formatDetailSize(bytes)

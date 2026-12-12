@@ -14,12 +14,16 @@ default = []
 test-kdf = []
 
 [dependencies]
+blake3.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 stronghold-core.workspace = true
 stronghold-crypto.workspace = true
 stronghold-store.workspace = true
 zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [lints.rust]
 unsafe_code = "deny"

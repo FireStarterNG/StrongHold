@@ -5,6 +5,7 @@
 
 pub mod dispatch;
 pub mod jni_bridge;
+pub mod key_arena;
 
 use core::ffi::{CStr, c_char};
 use std::ffi::CString;
@@ -208,16 +209,20 @@ mod tests {
         arm_injected_panic_under_lock, dispatch_on_engine_with_policy, set_mid_unlock_kdf_hook,
     };
     use crate::jni_bridge::{
-        JNI_EXCEPTION_CHECK_SLOT, Java_org_stronghold_vault_StrongHoldBridge_dispatchJson,
+        JNI_EXCEPTION_CHECK_SLOT, Java_org_stronghold_vault_StrongHoldBridge_blake3Finalize,
+        Java_org_stronghold_vault_StrongHoldBridge_blake3Free,
+        Java_org_stronghold_vault_StrongHoldBridge_blake3New,
+        Java_org_stronghold_vault_StrongHoldBridge_blake3Update,
+        Java_org_stronghold_vault_StrongHoldBridge_dispatchJson,
         Java_org_stronghold_vault_StrongHoldBridge_readItemChunkBytes,
         Java_org_stronghold_vault_StrongHoldBridge_streamWriteChunk,
         Java_org_stronghold_vault_StrongHoldBridge_zeroizeNow,
     };
     use core::ffi::c_void;
     use std::ffi::CString;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Mutex, PoisonError};
-    use stronghold_core::{StrongHoldEngine, b64_decode, b64_encode};
+    use stronghold_core::{ArenaProtectedKey32, StrongHoldEngine, b64_decode, b64_encode};
 
     /// Serializes unit tests touching the process-global `ENGINE` singleton.
     static GLOBAL_FFI_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -1116,5 +1121,318 @@ mod tests {
 
         stronghold_zeroize_now();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    static CHILD_PRE_SIGNAL_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(unix)]
+    unsafe extern "C" fn child_chained_sigabrt_verifier(
+        sig: libc::c_int,
+        _info: *mut libc::siginfo_t,
+        _ucontext: *mut libc::c_void,
+    ) {
+        let pre = CHILD_PRE_SIGNAL_EPOCH.load(Ordering::SeqCst);
+        let post = current_wipe_epoch();
+        let wiped = crate::key_arena::all_arena_bytes_zero();
+        let code = if sig == libc::SIGABRT && post == pre.wrapping_add(1) && wiped {
+            42
+        } else {
+            99
+        };
+        unsafe { libc::_exit(code) };
+    }
+
+    #[test]
+    fn key_arena_xor_share_mlock_zeroize_and_fatal_signal_wipe()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _serial = GLOBAL_FFI_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        assert!(crate::key_arena::ensure_initialized());
+        let _mlocked_diag = crate::key_arena::is_mlocked();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert!(
+            crate::key_arena::is_dontdump(),
+            "MADV_DONTDUMP must succeed on anonymous KeyArena pages on Linux/Android"
+        );
+
+        zeroize_global_engine();
+        assert!(crate::key_arena::all_arena_bytes_zero());
+
+        let secret = [0xA7u8; 32];
+        let protected = ArenaProtectedKey32::new(secret)?;
+        let slot_id = protected.slot_id();
+        let raw_share = crate::key_arena::read_raw_slot_bytes(slot_id);
+        assert_ne!(raw_share, [0u8; 32]);
+        assert_ne!(
+            raw_share, secret,
+            "KeyArena slot must hold XOR share, never raw unmasked secret"
+        );
+        assert!(!crate::key_arena::all_arena_bytes_zero());
+
+        let unmasked = protected
+            .try_unmask()
+            .ok_or("expected active ArenaProtectedKey32 to unmask")?;
+        assert_eq!(unmasked.as_bytes(), &secret);
+
+        // `zeroize_global_engine()` must wipe all 16,384 KeyArena bytes and invalidate outstanding shares.
+        let epoch_before = current_wipe_epoch();
+        zeroize_global_engine();
+        assert_eq!(current_wipe_epoch(), epoch_before + 1);
+        assert!(crate::key_arena::all_arena_bytes_zero());
+        assert!(
+            protected.try_unmask().is_none(),
+            "outstanding ArenaProtectedKey32 share must fail closed after arena wipe"
+        );
+        drop(protected);
+
+        // Fork an isolated Unix child process, install a chained `SA_SIGINFO` crash handler (simulating
+        // Android `debuggerd` / ART), re-chain `fatal_signal_handler`, allocate a live key share, and
+        // deliver a real `SIGABRT` from the OS kernel to verify `WIPE_EPOCH` + 16,384-byte arena wipe!
+        #[cfg(unix)]
+        {
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0, "fork failed");
+            if pid == 0 {
+                let Ok(child_key) = ArenaProtectedKey32::new([0x5Cu8; 32]) else {
+                    unsafe { libc::_exit(91) };
+                };
+                if crate::key_arena::all_arena_bytes_zero() || child_key.try_unmask().is_none() {
+                    unsafe { libc::_exit(92) };
+                }
+
+                let mut prev_verifier: libc::sigaction = unsafe { core::mem::zeroed() };
+                let _ = unsafe { libc::sigemptyset(&raw mut prev_verifier.sa_mask) };
+                prev_verifier.sa_sigaction =
+                    child_chained_sigabrt_verifier as *const () as libc::sighandler_t;
+                prev_verifier.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+                if unsafe {
+                    libc::sigaction(
+                        libc::SIGABRT,
+                        &raw const prev_verifier,
+                        core::ptr::null_mut(),
+                    )
+                } != 0
+                {
+                    unsafe { libc::_exit(93) };
+                }
+
+                crate::key_arena::reinstall_fatal_signal_handlers_for_test();
+                CHILD_PRE_SIGNAL_EPOCH.store(current_wipe_epoch(), Ordering::SeqCst);
+                let _ = unsafe { libc::raise(libc::SIGABRT) };
+                unsafe { libc::_exit(94) };
+            }
+
+            let mut status: libc::c_int = 0;
+            let waited = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+            assert_eq!(waited, pid);
+            assert!(
+                libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 42,
+                "fatal_signal_handler child verification failed (wait status = {status})"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn ffi_move_in_out_commands_and_jni_streaming_blake3_handles()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _serial = GLOBAL_FFI_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let tmp =
+            std::env::temp_dir().join(format!("stronghold_ffi_move_in_out_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp)?;
+
+        let mut jni = MockJniHarness::new();
+        let k0 = b64_encode(&[0x41; 32]);
+        let k1 = b64_encode(&[0x52; 32]);
+
+        assert_eq!(
+            jni.dispatch_json_val(&serde_json::json!({
+                "cmd": "init_storage",
+                "storage_root": tmp.to_string_lossy()
+            }))["ok"],
+            true
+        );
+        assert_eq!(
+            jni.dispatch_json_val(&serde_json::json!({
+                "cmd": "provision",
+                "primary_passphrase": "ffi-move-in-out-pass",
+                "hw_k0_b64": k0,
+                "hw_k1_b64": k1,
+                "fast_test_kdf": true
+            }))["ok"],
+            true
+        );
+
+        // 1. Stream 4.5 MiB with `source_delete_pending: true` -> verify `stream_blake3_hex`,
+        //    `source_delete_pending`, and `revision_tag`.
+        let payload: Vec<u8> = (0..(4 * 1024 * 1024 + 512 * 1024))
+            .map(|i| ((i * 37 + 17) % 251) as u8)
+            .collect();
+        let expected_b3 = blake3::hash(&payload).to_hex().to_string();
+
+        let begin = jni.dispatch_json_val(&serde_json::json!({
+            "cmd": "stream_put_begin",
+            "kind": "document",
+            "title": "EvidenceClip.mp4",
+            "subtitle": "video/mp4",
+            "tags": ["move"],
+            "mime_type": "video/mp4",
+            "source_delete_pending": true
+        }));
+        assert_eq!(begin["ok"], true);
+        let sid = begin["stream_id"]
+            .as_str()
+            .ok_or("missing stream_id")?
+            .to_owned();
+
+        for slice in payload.chunks(1024 * 1024) {
+            let len_i32 = i32::try_from(slice.len())?;
+            let wr = jni.stream_write_chunk(&sid, slice.to_vec(), len_i32);
+            assert_eq!(wr["ok"], true);
+        }
+
+        let fin = jni.dispatch_json_val(&serde_json::json!({
+            "cmd": "stream_finish",
+            "stream_id": sid
+        }));
+        assert_eq!(fin["ok"], true);
+        assert_eq!(fin["stream_blake3_hex"], expected_b3);
+        assert_eq!(fin["item"]["source_delete_pending"], true);
+        let item_id = fin["item"]["id"]
+            .as_str()
+            .ok_or("missing item id")?
+            .to_owned();
+        let rev1 = fin["item"]["revision_tag"]
+            .as_str()
+            .ok_or("missing revision_tag")?
+            .to_owned();
+        assert_eq!(rev1.len(), 64);
+
+        let ver = jni.dispatch_json_val(&serde_json::json!({
+            "cmd": "verify_item_integrity",
+            "id": item_id
+        }));
+        assert_eq!(ver["ok"], true);
+        assert_eq!(ver["blake3_hex"], expected_b3);
+
+        // 2. JNI streaming BLAKE3 handle verification (`blake3New` / `blake3Update` / `blake3Finalize` / `blake3Free`).
+        let env = jni.env_ptr();
+        let handle = unsafe {
+            Java_org_stronghold_vault_StrongHoldBridge_blake3New(env, core::ptr::null_mut())
+        };
+        assert!(handle > 0);
+        for slice in payload.chunks(700_000) {
+            // Pass a larger backing array with trailing 0xEE bytes to test `length` slicing.
+            let mut backing = vec![0xEEu8; slice.len() + 128];
+            backing[..slice.len()].copy_from_slice(slice);
+            let used_i32 = i32::try_from(slice.len())?;
+            let arr_jbytes = Box::into_raw(Box::new(backing)).cast::<c_void>();
+            let ok_u8 = unsafe {
+                Java_org_stronghold_vault_StrongHoldBridge_blake3Update(
+                    env,
+                    core::ptr::null_mut(),
+                    handle,
+                    arr_jbytes,
+                    used_i32,
+                )
+            };
+            let _ = unsafe { Box::from_raw(arr_jbytes.cast::<Vec<u8>>()) };
+            assert_eq!(ok_u8, 1);
+        }
+        let jstr_digest = unsafe {
+            Java_org_stronghold_vault_StrongHoldBridge_blake3Finalize(
+                env,
+                core::ptr::null_mut(),
+                handle,
+            )
+        };
+        assert!(!jstr_digest.is_null());
+        let digest_units = unsafe { Box::from_raw(jstr_digest.cast::<Vec<u16>>()) };
+        let jni_b3 = String::from_utf16(&digest_units)?;
+        assert_eq!(jni_b3, expected_b3);
+
+        // Finalized handle is removed (`blake3Finalize` second time returns null; `blake3Free` is idempotent).
+        let second_fin = unsafe {
+            Java_org_stronghold_vault_StrongHoldBridge_blake3Finalize(
+                env,
+                core::ptr::null_mut(),
+                handle,
+            )
+        };
+        assert!(second_fin.is_null());
+        unsafe {
+            Java_org_stronghold_vault_StrongHoldBridge_blake3Free(
+                env,
+                core::ptr::null_mut(),
+                handle,
+            );
+        }
+
+        // Bounded 32-handle table cap + `zeroize_global_engine()` clearing all handles.
+        let mut handles = Vec::with_capacity(32);
+        for _ in 0..32 {
+            let h = unsafe {
+                Java_org_stronghold_vault_StrongHoldBridge_blake3New(env, core::ptr::null_mut())
+            };
+            assert!(h > 0);
+            handles.push(h);
+        }
+        let overflow_h = unsafe {
+            Java_org_stronghold_vault_StrongHoldBridge_blake3New(env, core::ptr::null_mut())
+        };
+        assert_eq!(overflow_h, 0);
+
+        // Clear `source_delete_pending` via JSON dispatch, then test `delete_item_if_unchanged`.
+        let cleared = jni.dispatch_json_val(&serde_json::json!({
+            "cmd": "set_source_delete_pending",
+            "id": item_id,
+            "pending": false
+        }));
+        assert_eq!(cleared["ok"], true);
+        assert_eq!(cleared["item"]["source_delete_pending"], false);
+        let rev2 = cleared["item"]["revision_tag"]
+            .as_str()
+            .ok_or("missing cleared revision_tag")?
+            .to_owned();
+        assert_ne!(rev2, rev1);
+
+        let stale_del = jni.dispatch_json_val(&serde_json::json!({
+            "cmd": "delete_item_if_unchanged",
+            "id": item_id,
+            "expected_revision_tag": rev1
+        }));
+        assert_eq!(stale_del["ok"], false);
+        assert_eq!(stale_del["error"], "item_revision_changed");
+
+        let ok_del = jni.dispatch_json_val(&serde_json::json!({
+            "cmd": "delete_item_if_unchanged",
+            "id": item_id,
+            "expected_revision_tag": rev2
+        }));
+        assert_eq!(ok_del["ok"], true);
+        assert_eq!(ok_del["status"]["item_count"], 0);
+
+        // `zeroize_global_engine()` clears all 32 open BLAKE3 handles!
+        zeroize_global_engine();
+        for h in handles {
+            let after_wipe = unsafe {
+                Java_org_stronghold_vault_StrongHoldBridge_blake3Finalize(
+                    env,
+                    core::ptr::null_mut(),
+                    h,
+                )
+            };
+            assert!(after_wipe.is_null());
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
     }
 }

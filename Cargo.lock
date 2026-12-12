@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "stronghold-core"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "blake3",
  "serde",
@@ -598,7 +598,7 @@ dependencies = [
 
 [[package]]
 name = "stronghold-crypto"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "argon2",
  "blake3",
@@ -618,8 +618,10 @@ dependencies = [
 
 [[package]]
 name = "stronghold-ffi"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
+ "blake3",
+ "libc",
  "serde",
  "serde_json",
  "stronghold-core",
@@ -630,7 +632,7 @@ dependencies = [
 
 [[package]]
 name = "stronghold-store"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "blake3",
  "serde",

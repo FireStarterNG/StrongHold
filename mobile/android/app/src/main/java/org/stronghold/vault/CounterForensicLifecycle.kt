@@ -11,6 +11,9 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Counter-forensic runtime monitor enforcing synchronous `< 10 ms` Rust `zeroizeNow()` upon:
@@ -36,6 +39,8 @@ class CounterForensicLifecycle(
     private var baselineAdbEnabled: Int = readAdbEnabled()
     private var documentPickerGraceUntilElapsed: Long = 0L
     private var transferActive: Boolean = false
+    private val _usbDataConnected = MutableStateFlow(false)
+    val usbDataConnected: StateFlow<Boolean> = _usbDataConnected.asStateFlow()
 
     private val inactivityRunnable = Runnable {
         triggerImmediateZeroize("inactivity_120s")
@@ -50,20 +55,28 @@ class CounterForensicLifecycle(
                 }
                 UsbManager.ACTION_USB_DEVICE_ATTACHED,
                 UsbManager.ACTION_USB_ACCESSORY_ATTACHED -> {
+                    _usbDataConnected.value = true
                     triggerImmediateZeroize("usb_device_attached")
                 }
                 ACTION_USB_STATE -> {
-                    // Android delivers a sticky broadcast on registration; ignore the sticky snapshot
-                    // if already tethered at registration, and wipe on any active data/adb transition.
-                    if (isInitialStickyBroadcast && !initialUsbBroadcastIgnored) {
-                        initialUsbBroadcastIgnored = true
-                        return
-                    }
                     val extras = intent.extras
                     val connected = extras?.getBoolean("connected", false) == true
                     val configured = extras?.getBoolean("configured", false) == true
                     val hostConnected = extras?.getBoolean("host_connected", false) == true
-                    if (connected || configured || hostConnected) {
+                    val active = CounterForensicTransferPolicy.isUsbDataActive(
+                        connected = connected,
+                        configured = configured,
+                        hostConnected = hostConnected
+                    )
+                    _usbDataConnected.value = active
+                    // Android delivers a sticky broadcast on registration; record initial USB state
+                    // for the Lock-Screen warning banner without looping at launch, and wipe on any
+                    // dynamic attach transition.
+                    if (isInitialStickyBroadcast && !initialUsbBroadcastIgnored) {
+                        initialUsbBroadcastIgnored = true
+                        return
+                    }
+                    if (active) {
                         triggerImmediateZeroize("usb_state_attached")
                     }
                 }
@@ -87,6 +100,19 @@ class CounterForensicLifecycle(
         if (registered) return
         baselineAdbEnabled = readAdbEnabled()
         initialUsbBroadcastIgnored = false
+
+        runCatching {
+            val stickyUsb = context.registerReceiver(null, IntentFilter(ACTION_USB_STATE))
+            val extras = stickyUsb?.extras
+            val connected = extras?.getBoolean("connected", false) == true
+            val configured = extras?.getBoolean("configured", false) == true
+            val hostConnected = extras?.getBoolean("host_connected", false) == true
+            _usbDataConnected.value = CounterForensicTransferPolicy.isUsbDataActive(
+                connected = connected,
+                configured = configured,
+                hostConnected = hostConnected
+            )
+        }
 
         val filter = IntentFilter().apply {
             addAction(ACTION_USB_STATE)

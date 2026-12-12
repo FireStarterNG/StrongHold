@@ -386,10 +386,11 @@ struct VaultHomeView: View {
     }
 
     static func formatBytes(_ b: UInt64) -> String {
-        if b < 1024 { return "\(b) B" }
-        if b < 1024 * 1024 { return String(format: "%.1f KiB", Double(b) / 1024.0) }
-        if b < 1024 * 1024 * 1024 { return String(format: "%.2f MiB", Double(b) / (1024.0 * 1024.0)) }
-        return String(format: "%.2f GiB", Double(b) / (1024.0 * 1024.0 * 1024.0))
+        StrongHoldViewModel.formatSummaryBytes(b)
+    }
+
+    static func formatDetailBytes(_ b: UInt64) -> String {
+        StrongHoldViewModel.formatDetailBytes(b)
     }
 }
 
@@ -605,7 +606,7 @@ private struct IosItemDetailViewerSheet: View {
                 case .photo(let summary, let uiImg, let byteCount):
                     ScrollView {
                         VStack(spacing: 14) {
-                            Text("100% EXIF/GPS/XMP Stripped in Rust RAM • \(VaultHomeView.formatBytes(UInt64(byteCount))) • 0 Temp Files")
+                            Text("100% EXIF/GPS/XMP Stripped in Rust RAM • \(VaultHomeView.formatDetailBytes(UInt64(max(byteCount, 0)))) • 0 Temp Files")
                                 .font(.caption2)
                                 .foregroundStyle(Color(red: 0.18, green: 0.90, blue: 0.62))
 
@@ -626,7 +627,7 @@ private struct IosItemDetailViewerSheet: View {
 
                 case .document(let summary, let pdfDoc, let textSummary):
                     VStack(spacing: 12) {
-                        Text("\(summary.mime_type) • \(VaultHomeView.formatBytes(summary.size_bytes)) • In-RAM Viewer (0 Temp Files)")
+                        Text("\(summary.mime_type) • \(VaultHomeView.formatDetailBytes(summary.size_bytes)) • In-RAM Viewer (0 Temp Files)")
                             .font(.caption2)
                             .foregroundStyle(Color(red: 0.18, green: 0.90, blue: 0.62))
 
@@ -649,7 +650,7 @@ private struct IosItemDetailViewerSheet: View {
                 case .largeFile(let summary, let chunkCount, let headerPreview, let verifiedBlake3Hex):
                     ScrollView {
                         VStack(alignment: .leading, spacing: 14) {
-                            Text("\(summary.mime_type) • \(VaultHomeView.formatBytes(summary.size_bytes)) • \(chunkCount) × 4 MiB XChaCha20-Poly1305 Blocks")
+                            Text("\(summary.mime_type) • \(VaultHomeView.formatDetailBytes(summary.size_bytes)) • \(chunkCount) × 4 MiB XChaCha20-Poly1305 Blocks")
                                 .font(.caption)
                                 .foregroundStyle(Color(red: 0.18, green: 0.90, blue: 0.62))
 

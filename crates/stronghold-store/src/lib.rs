@@ -17,8 +17,8 @@ use zeroize::Zeroizing;
 use stronghold_crypto::{CryptoError, Csprng, OsCsprng};
 
 pub use index::{
-    ItemKind, ItemSummary, MAX_IN_RAM_GET_BYTES, MAX_ITEM_PAYLOAD_BYTES, VaultCatalog,
-    VaultItemMeta, read_bounded_payload_block,
+    ItemKind, ItemSummary, MAX_ENCODED_CATALOG_BYTES, MAX_IN_RAM_GET_BYTES, MAX_ITEM_PAYLOAD_BYTES,
+    VaultCatalog, VaultItemMeta, read_bounded_payload_block,
 };
 pub use manifest::{
     CompartmentRole, MANIFEST_BYTES, ManifestHeader, SlotPayload, UnwrappedCompartment,

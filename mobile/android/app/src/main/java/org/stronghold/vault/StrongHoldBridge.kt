@@ -40,7 +40,9 @@ data class VaultItemSummary(
     val mimeType: String,
     val sizeBytes: Long,
     val createdAtUnix: Long,
-    val updatedAtUnix: Long
+    val updatedAtUnix: Long,
+    val sourceDeletePending: Boolean = false,
+    val revisionTag: String = ""
 )
 
 data class CredentialPayload(
@@ -91,6 +93,7 @@ data class DispatchResult(
     val chunkCount: Int? = null,
     val previewB64: String? = null,
     val blake3Hex: String? = null,
+    val streamBlake3Hex: String? = null,
     val bytesWritten: Long? = null
 )
 
@@ -114,6 +117,18 @@ object StrongHoldBridge {
 
     @JvmStatic
     external fun readItemChunkBytes(itemId: String, chunkIndex: Int): ByteArray?
+
+    @JvmStatic
+    external fun blake3New(): Long
+
+    @JvmStatic
+    external fun blake3Update(handle: Long, chunk: ByteArray, length: Int): Boolean
+
+    @JvmStatic
+    external fun blake3Finalize(handle: Long): String?
+
+    @JvmStatic
+    external fun blake3Free(handle: Long)
 
     fun execute(command: JSONObject): DispatchResult {
         val rawResponse = dispatchJson(command.toString())
@@ -253,7 +268,8 @@ object StrongHoldBridge {
         subtitle: String,
         tags: List<String>,
         mimeType: String,
-        payloadBytes: ByteArray
+        payloadBytes: ByteArray,
+        sourceDeletePending: Boolean = false
     ): DispatchResult {
         val b64 = Base64.encodeToString(payloadBytes, Base64.NO_WRAP)
         val req = JSONObject()
@@ -264,6 +280,7 @@ object StrongHoldBridge {
             .put("tags", JSONArray(tags))
             .put("mime_type", mimeType)
             .put("payload_b64", b64)
+            .put("source_delete_pending", sourceDeletePending)
         if (!id.isNullOrEmpty()) {
             req.put("id", id)
         }
@@ -284,13 +301,30 @@ object StrongHoldBridge {
                 .put("id", id)
         )
 
+    fun deleteItemIfUnchanged(id: String, expectedRevisionTag: String): DispatchResult =
+        execute(
+            JSONObject()
+                .put("cmd", "delete_item_if_unchanged")
+                .put("id", id)
+                .put("expected_revision_tag", expectedRevisionTag)
+        )
+
+    fun setSourceDeletePending(id: String, pending: Boolean): DispatchResult =
+        execute(
+            JSONObject()
+                .put("cmd", "set_source_delete_pending")
+                .put("id", id)
+                .put("pending", pending)
+        )
+
     fun streamPutBegin(
         id: String?,
         kind: VaultItemKind,
         title: String,
         subtitle: String,
         tags: List<String>,
-        mimeType: String
+        mimeType: String,
+        sourceDeletePending: Boolean = false
     ): DispatchResult {
         val req = JSONObject()
             .put("cmd", "stream_put_begin")
@@ -299,6 +333,7 @@ object StrongHoldBridge {
             .put("subtitle", subtitle)
             .put("tags", JSONArray(tags))
             .put("mime_type", mimeType)
+            .put("source_delete_pending", sourceDeletePending)
         if (!id.isNullOrEmpty()) {
             req.put("id", id)
         }
@@ -464,6 +499,11 @@ object StrongHoldBridge {
             } else {
                 null
             }
+            val streamBlake3Hex = if (root.has("stream_blake3_hex") && !root.isNull("stream_blake3_hex")) {
+                root.optString("stream_blake3_hex")
+            } else {
+                null
+            }
             val bytesWritten = if (root.has("bytes_written") && !root.isNull("bytes_written")) {
                 root.optLong("bytes_written")
             } else {
@@ -485,6 +525,7 @@ object StrongHoldBridge {
                 chunkCount = chunkCount,
                 previewB64 = previewB64,
                 blake3Hex = blake3Hex,
+                streamBlake3Hex = streamBlake3Hex,
                 bytesWritten = bytesWritten
             )
         } catch (e: Exception) {
@@ -510,7 +551,9 @@ object StrongHoldBridge {
             mimeType = obj.optString("mime_type", "application/octet-stream"),
             sizeBytes = obj.optLong("size_bytes", 0L),
             createdAtUnix = obj.optLong("created_at_unix", 0L),
-            updatedAtUnix = obj.optLong("updated_at_unix", 0L)
+            updatedAtUnix = obj.optLong("updated_at_unix", 0L),
+            sourceDeletePending = obj.optBoolean("source_delete_pending", false),
+            revisionTag = obj.optString("revision_tag", "")
         )
     }
 }

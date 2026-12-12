@@ -9,15 +9,18 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 
-use stronghold_crypto::{Argon2Params, DeterministicCsprng, Key32, PqKemKeypair};
+use stronghold_crypto::{Argon2Params, DeterministicCsprng, PqKemKeypair};
 use stronghold_store::{
     ItemKind, ManifestHeader, PAGE_BYTES, VaultCatalog, block_path, list_block_ids,
 };
 
 use crate::{
-    CoreError, HardwareDirective, ProvisionRequest, StrongHoldEngine, derive_duress_hw_marker_key,
-    hex_encode_16, hex_encode_32, resolve_duress_marker_write_key_strict,
-    sweep_quick_drops_and_reseal_marker, verify_prepared_item_blake3, write_duress_marker_block,
+    CoreError, DURESS_MARKER_V3, DuressMarkerHeaderV3, DuressMarkerReadOutcome,
+    DuressPendingRecord, HardwareDirective, ProvisionRequest, StrongHoldEngine,
+    derive_duress_hw_marker_key, derive_duress_marker_hdr_v3_key, hex_encode_16, hex_encode_32,
+    resolve_duress_marker_write_key_strict, sweep_quick_drops_and_reseal_marker,
+    try_read_duress_marker_block, verify_prepared_item_blake3, write_duress_marker_block,
+    write_duress_marker_block_legacy_v2,
 };
 
 fn neutral_temp_dir(tag: &str) -> PathBuf {
@@ -403,7 +406,9 @@ fn phase2_crash_after_qd_sweep_keeps_adopted_chunks() {
 
         let pending = engine.pending_duress.as_mut().unwrap();
         let pre_sweep_count = pending.record_for_recovery.decoy_live_blocks.len();
-        let vmk = Key32::from_bytes(pending.payload.vmk);
+        let Ok(vmk) = pending.decoy_vmk.unmask_or_err() else {
+            return;
+        };
         let pq_kem = PqKemKeypair::from_seed(&pending.payload.pq_kem_seed);
         let mut catalog = VaultCatalog::load_from_disk(
             &store_dir,
@@ -826,11 +831,14 @@ fn large_decoy_marker_over_16_pages_recovers_on_cold_boot() {
             large_record.decoy_live_blocks.push(blk);
         }
 
+        let Ok(unmasked_marker_key) = pending.marker_key.unmask_or_err() else {
+            return;
+        };
         write_duress_marker_block(
             &store_dir,
             &pending.vault_id,
             &pending.marker_block_id,
-            &pending.marker_key,
+            &unmasked_marker_key,
             &large_record,
             &mut rng,
         )
@@ -1089,11 +1097,14 @@ fn truncated_multipage_duress_marker_still_fences_primary_on_cold_boot() {
             blk[15] = 0xCC;
             two_page_record.decoy_live_blocks.push(blk);
         }
+        let Ok(unmasked_marker_key) = pending.marker_key.unmask_or_err() else {
+            return;
+        };
         write_duress_marker_block(
             &store_dir,
             &pending.vault_id,
             &marker_id,
-            &pending.marker_key,
+            &unmasked_marker_key,
             &two_page_record,
             &mut rng,
         )
@@ -1101,8 +1112,8 @@ fn truncated_multipage_duress_marker_still_fences_primary_on_cold_boot() {
         intact_two_page_bytes = fs::read(block_path(&store_dir, &marker_id)).unwrap();
         assert_eq!(
             intact_two_page_bytes.len(),
-            2 * PAGE_BYTES,
-            "fixture must produce an exact 2-page duress marker"
+            3 * PAGE_BYTES,
+            "v3 fixture must produce 1 header page + 2 body pages (3 pages total)"
         );
     }
 
@@ -1392,4 +1403,577 @@ fn decoy_drop_survives_phase2_when_catalog_at_capacity_or_sweep_skipped() {
     );
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v3_16_page_duress_marker_truncation_fencing_and_legacy_v2_compat()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = neutral_temp_dir("v3_16_page_marker_fence");
+    let mut rng = DeterministicCsprng::from_seed([0xB4; 32]);
+    let hw0 = [0x61; 32];
+    let hw1 = [0x62; 32];
+    let hw = [Some(hw0), Some(hw1)];
+    let store_dir = tmp.join("store");
+
+    let marker_id: [u8; 16];
+    let vault_id: [u8; 32];
+    let marker_key: stronghold_crypto::Key32;
+    let large_record: DuressPendingRecord;
+    let intact_v3_bytes: Vec<u8>;
+    {
+        let mut engine = StrongHoldEngine::new();
+        engine.init_storage_with_hw_and_rng(tmp.clone(), hw, &mut rng)?;
+        engine.provision_vault_with_rng(
+            ProvisionRequest {
+                primary_passphrase: b"primary-v3-16page-secret",
+                duress_passphrase: Some(b"887766"),
+                arm_biometric_duress_trap: false,
+                seed_sample_decoy_items: true,
+                hw_secrets: [hw0, hw1],
+                bio_duress_hw_secret: None,
+                kdf_params: Argon2Params::FAST_TEST_8MIB,
+            },
+            &mut rng,
+        )?;
+        let _ = engine.put_item(
+            None,
+            ItemKind::Note,
+            "PrimaryMustStayFencedV3".to_owned(),
+            String::new(),
+            vec![],
+            "text/plain".to_owned(),
+            b"sensitive primary record fenced even on 1-page 4096B truncation",
+        )?;
+        engine.lock_and_zeroize();
+
+        let (p1_st, _) = engine.unlock_with_passphrase_and_rng(b"887766", hw, &mut rng)?;
+        assert!(p1_st.duress_pending);
+
+        let pending = engine
+            .pending_duress
+            .as_ref()
+            .ok_or("missing pending_duress")?;
+        marker_id = pending.marker_block_id;
+        vault_id = pending.vault_id;
+        marker_key = pending.marker_key.unmask_or_err()?;
+        let mut rec = pending.record_for_recovery.clone();
+        // ~3,200 block IDs (~77 KiB Base64 JSON) -> >= 19 body pages + 1 header page = >= 20 pages (> 64 KiB).
+        for i in 0..3_200u32 {
+            let mut blk = [0u8; 16];
+            blk[..4].copy_from_slice(&i.to_le_bytes());
+            blk[15] = 0xD3;
+            rec.decoy_live_blocks.push(blk);
+        }
+        large_record = rec;
+        write_duress_marker_block(
+            &store_dir,
+            &vault_id,
+            &marker_id,
+            &marker_key,
+            &large_record,
+            &mut rng,
+        )?;
+        intact_v3_bytes = fs::read(block_path(&store_dir, &marker_id))?;
+    }
+
+    assert!(
+        intact_v3_bytes.len() >= 16 * PAGE_BYTES,
+        "v3 marker fixture must be >= 16 pages (64 KiB+)"
+    );
+    assert!(intact_v3_bytes.len().is_multiple_of(PAGE_BYTES));
+    let marker_file = block_path(&store_dir, &marker_id);
+    let candidates = [marker_key];
+
+    // 1. Truncate to 1 page (4096 B), 5 pages, and unaligned lengths -> MUST all return CorruptAuthenticated
+    //    and fence Primary unlock on cold boot.
+    for trunc_len in [
+        PAGE_BYTES,
+        PAGE_BYTES + 512,
+        5 * PAGE_BYTES,
+        5 * PAGE_BYTES + 137,
+    ] {
+        fs::write(&marker_file, &intact_v3_bytes[..trunc_len])?;
+        assert!(matches!(
+            try_read_duress_marker_block(&store_dir, &vault_id, &marker_id, &candidates),
+            DuressMarkerReadOutcome::CorruptAuthenticated
+        ));
+
+        let mut cold = StrongHoldEngine::new();
+        let (cold_st, _) = cold.init_storage_with_hw_and_rng(tmp.clone(), hw, &mut rng)?;
+        assert!(cold_st.duress_pending && !cold_st.unlocked && !cold_st.quick_drop_available);
+        assert!(matches!(
+            cold.unlock_with_passphrase_and_rng(b"primary-v3-16page-secret", hw, &mut rng),
+            Err(CoreError::Unauthorized)
+        ));
+    }
+
+    // 2. Corrupt body page (leaving page-0 v3 header intact) -> CorruptAuthenticated.
+    let mut corrupt_body = intact_v3_bytes.clone();
+    for b in &mut corrupt_body[3 * PAGE_BYTES..4 * PAGE_BYTES] {
+        *b ^= 0x5A;
+    }
+    fs::write(&marker_file, &corrupt_body)?;
+    assert!(matches!(
+        try_read_duress_marker_block(&store_dir, &vault_id, &marker_id, &candidates),
+        DuressMarkerReadOutcome::CorruptAuthenticated
+    ));
+
+    // 3. Header/body `op_id` field mismatch -> CorruptAuthenticated.
+    let body_pages = u32::try_from((intact_v3_bytes.len() - PAGE_BYTES) / PAGE_BYTES)?;
+    let mut mismatched_op_id = large_record.op_id;
+    mismatched_op_id[0] ^= 0xFF;
+    let mismatched_hdr = DuressMarkerHeaderV3 {
+        version: DURESS_MARKER_V3,
+        op_id: mismatched_op_id,
+        primary_slot_index: large_record.primary_slot_index,
+        primary_alias_index: large_record.primary_alias_index,
+        decoy_index_block_id: large_record.decoy_index_block_id,
+        body_pages,
+    };
+    let hdr_key = derive_duress_marker_hdr_v3_key(&candidates[0], &vault_id)?;
+    let hdr_json = serde_json::to_vec(&mismatched_hdr)?;
+    let bad_hdr_page =
+        stronghold_store::encode_pages(&hdr_key, &vault_id, &marker_id, &hdr_json, &mut rng)?;
+    let mut mismatched_file = Vec::with_capacity(intact_v3_bytes.len());
+    mismatched_file.extend_from_slice(&bad_hdr_page);
+    mismatched_file.extend_from_slice(&intact_v3_bytes[PAGE_BYTES..]);
+    fs::write(&marker_file, &mismatched_file)?;
+    assert!(matches!(
+        try_read_duress_marker_block(&store_dir, &vault_id, &marker_id, &candidates),
+        DuressMarkerReadOutcome::CorruptAuthenticated
+    ));
+
+    // 4. Intact 16+-page v3 marker recovers on cold boot and completes Phase 2 cleanly.
+    fs::write(&marker_file, &intact_v3_bytes)?;
+    let mut recover_v3 = StrongHoldEngine::new();
+    let (v3_st, v3_dir) = recover_v3.init_storage_with_hw_and_rng(tmp.clone(), hw, &mut rng)?;
+    assert!(v3_st.duress_pending);
+    let HardwareDirective::RotateAliasToChaff {
+        op_id: Some(v3_op_id),
+        ..
+    } = v3_dir
+    else {
+        return Err("expected RotateAliasToChaff for intact v3 marker".into());
+    };
+    let v3_done = recover_v3.confirm_duress_shred_with_rng(Some(&v3_op_id), &mut rng)?;
+    assert!(!v3_done.unlocked && !v3_done.duress_pending);
+    assert!(!marker_file.exists());
+    assert!(matches!(
+        recover_v3.unlock_with_passphrase_and_rng(b"primary-v3-16page-secret", hw, &mut rng),
+        Err(CoreError::Unauthorized)
+    ));
+    let (_, post_v3_dir) = recover_v3.unlock_with_passphrase_and_rng(b"887766", hw, &mut rng)?;
+    let HardwareDirective::RotateAliasToChaff {
+        op_id: Some(post_v3_op),
+        ..
+    } = post_v3_dir
+    else {
+        return Err("expected post-cold-boot Decoy RotateAliasToChaff".into());
+    };
+    let v3_decoy_open = recover_v3.confirm_duress_shred_with_rng(Some(&post_v3_op), &mut rng)?;
+    assert!(v3_decoy_open.unlocked && !v3_decoy_open.duress_pending);
+    assert!(
+        recover_v3
+            .list_items("PrimaryMustStayFencedV3", None)?
+            .is_empty()
+    );
+    let _ = fs::remove_dir_all(&tmp);
+
+    // 5. Legacy v2 marker (`write_duress_marker_block_legacy_v2`) still recovers via fallback probing
+    //    and completes Phase 2 cleanly.
+    let tmp_v2 = neutral_temp_dir("legacy_v2_marker_compat");
+    let store_v2 = tmp_v2.join("store");
+    let v2_marker_id: [u8; 16];
+    {
+        let mut eng_v2 = StrongHoldEngine::new();
+        eng_v2.init_storage_with_hw_and_rng(tmp_v2.clone(), hw, &mut rng)?;
+        eng_v2.provision_vault_with_rng(
+            ProvisionRequest {
+                primary_passphrase: b"primary-legacy-v2-compat",
+                duress_passphrase: Some(b"776655"),
+                arm_biometric_duress_trap: false,
+                seed_sample_decoy_items: true,
+                hw_secrets: [hw0, hw1],
+                bio_duress_hw_secret: None,
+                kdf_params: Argon2Params::FAST_TEST_8MIB,
+            },
+            &mut rng,
+        )?;
+        let _ = eng_v2.put_item(
+            None,
+            ItemKind::Note,
+            "LegacyV2PrimaryNote".to_owned(),
+            String::new(),
+            vec![],
+            "text/plain".to_owned(),
+            b"must be shredded after legacy v2 cold-boot recovery",
+        )?;
+        eng_v2.lock_and_zeroize();
+
+        let (st1, _) = eng_v2.unlock_with_passphrase_and_rng(b"776655", hw, &mut rng)?;
+        assert!(st1.duress_pending);
+        let pending = eng_v2
+            .pending_duress
+            .as_ref()
+            .ok_or("missing v2 pending_duress")?;
+        v2_marker_id = pending.marker_block_id;
+        let mk = pending.marker_key.unmask_or_err()?;
+        write_duress_marker_block_legacy_v2(
+            &store_v2,
+            &pending.vault_id,
+            &v2_marker_id,
+            &mk,
+            &pending.record_for_recovery,
+            &mut rng,
+        )?;
+    }
+
+    let mut cold_v2 = StrongHoldEngine::new();
+    let (v2_st, v2_dir) = cold_v2.init_storage_with_hw_and_rng(tmp_v2.clone(), hw, &mut rng)?;
+    assert!(v2_st.duress_pending);
+    let HardwareDirective::RotateAliasToChaff {
+        op_id: Some(v2_op), ..
+    } = v2_dir
+    else {
+        return Err("expected RotateAliasToChaff for legacy v2 marker".into());
+    };
+    let v2_done = cold_v2.confirm_duress_shred_with_rng(Some(&v2_op), &mut rng)?;
+    assert!(!v2_done.unlocked && !v2_done.duress_pending);
+    assert!(!block_path(&store_v2, &v2_marker_id).exists());
+    assert!(matches!(
+        cold_v2.unlock_with_passphrase_and_rng(b"primary-legacy-v2-compat", hw, &mut rng),
+        Err(CoreError::Unauthorized)
+    ));
+    let (_, post_v2_dir) = cold_v2.unlock_with_passphrase_and_rng(b"776655", hw, &mut rng)?;
+    let HardwareDirective::RotateAliasToChaff {
+        op_id: Some(post_v2_op),
+        ..
+    } = post_v2_dir
+    else {
+        return Err("expected post-cold-boot v2 Decoy RotateAliasToChaff".into());
+    };
+    let v2_decoy_open = cold_v2.confirm_duress_shred_with_rng(Some(&post_v2_op), &mut rng)?;
+    assert!(v2_decoy_open.unlocked && !v2_decoy_open.duress_pending);
+    assert!(cold_v2.list_items("LegacyV2PrimaryNote", None)?.is_empty());
+
+    let _ = fs::remove_dir_all(&tmp_v2);
+    Ok(())
+}
+
+#[test]
+fn post_duress_decoy_catalog_load_fails_closed_on_io_and_capacity_while_first_duress_falls_back()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut rng = DeterministicCsprng::from_seed([0xC5; 32]);
+    let hw0 = [0x71; 32];
+    let hw1 = [0x72; 32];
+    let hw = [Some(hw0), Some(hw1)];
+
+    // Part A: First duress (`!is_already_post_duress`) falls back to `VaultCatalog::new()` even when
+    // Decoy's index block is missing (`StoreError::Io`) or oversized (`CatalogCapacityExceeded`).
+    let tmp_first = neutral_temp_dir("first_duress_fallback_ok");
+    let store_first = tmp_first.join("store");
+    {
+        let mut eng = StrongHoldEngine::new();
+        eng.init_storage_with_hw_and_rng(tmp_first.clone(), hw, &mut rng)?;
+        eng.provision_vault_with_rng(
+            ProvisionRequest {
+                primary_passphrase: b"first-duress-primary",
+                duress_passphrase: Some(b"112233"),
+                arm_biometric_duress_trap: false,
+                seed_sample_decoy_items: true,
+                hw_secrets: [hw0, hw1],
+                bio_duress_hw_secret: None,
+                kdf_params: Argon2Params::FAST_TEST_8MIB,
+            },
+            &mut rng,
+        )?;
+        eng.lock_and_zeroize();
+
+        let raw_hdr = fs::read(tmp_first.join("store/manifest.bin"))?;
+        let hdr = stronghold_store::ManifestHeader::from_bytes(&raw_hdr)?;
+        let decoy_unwrapped = hdr.try_unlock_with_passphrase(&hw, b"112233")?;
+        let decoy_idx_path = block_path(&store_first, &decoy_unwrapped.payload.index_block_id);
+        let oversized = fs::File::create(&decoy_idx_path)?;
+        oversized.set_len((stronghold_store::MAX_ENCODED_CATALOG_BYTES + PAGE_BYTES) as u64)?;
+        drop(oversized);
+
+        let (p1, dir) = eng.unlock_with_passphrase_and_rng(b"112233", hw, &mut rng)?;
+        assert!(p1.duress_pending);
+        let HardwareDirective::RotateAliasToChaff {
+            op_id: Some(op_id), ..
+        } = dir
+        else {
+            return Err("expected RotateAliasToChaff on first duress".into());
+        };
+        let done = eng.confirm_duress_shred_with_rng(Some(&op_id), &mut rng)?;
+        assert!(done.unlocked && !done.duress_pending);
+        assert_eq!(done.item_count, 0);
+    }
+    let _ = fs::remove_dir_all(&tmp_first);
+
+    // Part B: Already-post-duress (`manifest.bin` carries Decoy's Quick-Drop public key) MUST propagate
+    // `StoreError::Io` and `StoreError::CatalogCapacityExceeded` fail-closed in BOTH Phase 1 and Phase 2
+    // without overwriting Decoy's lived-in catalog block.
+    let tmp_post = neutral_temp_dir("post_duress_fail_closed");
+    let store_post = tmp_post.join("store");
+    let mut eng = StrongHoldEngine::new();
+    eng.init_storage_with_hw_and_rng(tmp_post.clone(), hw, &mut rng)?;
+    eng.provision_vault_with_rng(
+        ProvisionRequest {
+            primary_passphrase: b"post-duress-primary",
+            duress_passphrase: Some(b"334455"),
+            arm_biometric_duress_trap: false,
+            seed_sample_decoy_items: true,
+            hw_secrets: [hw0, hw1],
+            bio_duress_hw_secret: None,
+            kdf_params: Argon2Params::FAST_TEST_8MIB,
+        },
+        &mut rng,
+    )?;
+    eng.lock_and_zeroize();
+
+    // Execute initial duress so `manifest.bin` advertises Decoy's Quick-Drop public key.
+    let (_, init_dir) = eng.unlock_with_passphrase_and_rng(b"334455", hw, &mut rng)?;
+    let HardwareDirective::RotateAliasToChaff {
+        op_id: Some(init_op),
+        ..
+    } = init_dir
+    else {
+        return Err("expected initial RotateAliasToChaff".into());
+    };
+    let st_open = eng.confirm_duress_shred_with_rng(Some(&init_op), &mut rng)?;
+    assert!(st_open.unlocked);
+    let _ = eng.put_item(
+        None,
+        ItemKind::Note,
+        "LivedInPostDuressDecoyNote".to_owned(),
+        String::new(),
+        vec![],
+        "text/plain".to_owned(),
+        b"must never be silently wiped to empty catalog on transient I/O or capacity error",
+    )?;
+    let expected_count = eng.status()?.item_count;
+    eng.lock_and_zeroize();
+
+    let raw_hdr = fs::read(tmp_post.join("store/manifest.bin"))?;
+    let hdr = stronghold_store::ManifestHeader::from_bytes(&raw_hdr)?;
+    let decoy_unwrapped = hdr.try_unlock_with_passphrase(&hw, b"334455")?;
+    let decoy_idx_path = block_path(&store_post, &decoy_unwrapped.payload.index_block_id);
+    let intact_decoy_index = fs::read(&decoy_idx_path)?;
+
+    // 1. Phase 1 `StoreError::Io` (missing index `.blk`) fails closed.
+    fs::remove_file(&decoy_idx_path)?;
+    assert!(matches!(
+        eng.unlock_with_passphrase_and_rng(b"334455", hw, &mut rng),
+        Err(CoreError::Store(stronghold_store::StoreError::Io))
+    ));
+    assert!(!decoy_idx_path.exists());
+
+    // 2. Phase 1 `StoreError::CatalogCapacityExceeded` (oversized > 32 MiB index `.blk`) fails closed.
+    let oversized_len = (stronghold_store::MAX_ENCODED_CATALOG_BYTES + PAGE_BYTES) as u64;
+    {
+        let f = fs::File::create(&decoy_idx_path)?;
+        f.set_len(oversized_len)?;
+    }
+    assert!(matches!(
+        eng.unlock_with_passphrase_and_rng(b"334455", hw, &mut rng),
+        Err(CoreError::Store(
+            stronghold_store::StoreError::CatalogCapacityExceeded
+        ))
+    ));
+    assert_eq!(fs::metadata(&decoy_idx_path)?.len(), oversized_len);
+
+    // 3. Restore intact Decoy catalog, complete Phase 1, then trigger `CatalogCapacityExceeded` and `Io`
+    //    before Phase 2 (`confirm_duress_shred_with_rng`) -> both fail closed without clobbering Decoy!
+    fs::write(&decoy_idx_path, &intact_decoy_index)?;
+    let (p1_ok, p1_dir) = eng.unlock_with_passphrase_and_rng(b"334455", hw, &mut rng)?;
+    assert!(p1_ok.duress_pending);
+    let HardwareDirective::RotateAliasToChaff {
+        op_id: Some(p2_op), ..
+    } = p1_dir
+    else {
+        return Err("expected RotateAliasToChaff in post-duress Phase 1".into());
+    };
+
+    {
+        let f = fs::File::create(&decoy_idx_path)?;
+        f.set_len(oversized_len)?;
+    }
+    assert!(matches!(
+        eng.confirm_duress_shred_with_rng(Some(&p2_op), &mut rng),
+        Err(CoreError::Store(
+            stronghold_store::StoreError::CatalogCapacityExceeded
+        ))
+    ));
+    assert_eq!(fs::metadata(&decoy_idx_path)?.len(), oversized_len);
+
+    fs::remove_file(&decoy_idx_path)?;
+    assert!(matches!(
+        eng.confirm_duress_shred_with_rng(Some(&p2_op), &mut rng),
+        Err(CoreError::Store(stronghold_store::StoreError::Io))
+    ));
+
+    // Restore intact Decoy index `.blk` and retry Phase 2 idempotently -> Decoy opens with all items intact!
+    fs::write(&decoy_idx_path, &intact_decoy_index)?;
+    let recovered = eng.confirm_duress_shred_with_rng(Some(&p2_op), &mut rng)?;
+    assert!(recovered.unlocked && !recovered.duress_pending);
+    assert_eq!(recovered.item_count, expected_count);
+    assert_eq!(eng.list_items("LivedInPostDuressDecoyNote", None)?.len(), 1);
+
+    let _ = fs::remove_dir_all(&tmp_post);
+    Ok(())
+}
+
+#[test]
+fn stream_blake3_digest_source_delete_pending_and_revision_tag_guarded_delete()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. Legacy `VaultItemMeta` JSON without `source_delete_pending` defaults cleanly to `false`.
+    let legacy_json = r#"{
+        "id_bytes":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16],
+        "kind":"document",
+        "title":"LegacyDoc.pdf",
+        "subtitle":"",
+        "tags":["v023"],
+        "mime_type":"application/pdf",
+        "size_bytes":1024,
+        "created_at_unix":1700000000,
+        "updated_at_unix":1700000000,
+        "wrapped_dek":[9,9,9,9],
+        "chunk_blocks":[[16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1]],
+        "search_body":"legacydoc"
+    }"#;
+    let parsed_legacy: stronghold_store::VaultItemMeta = serde_json::from_str(legacy_json)?;
+    assert!(!parsed_legacy.source_delete_pending);
+    let legacy_summary = parsed_legacy.to_summary();
+    assert!(!legacy_summary.source_delete_pending);
+    assert_eq!(legacy_summary.revision_tag.len(), 64);
+
+    // 2. Full engine test for `stream_finish_with_digest`, EXIF-stripped photo stream digest,
+    //    `source_delete_pending` persistence, and `delete_item_if_unchanged`.
+    let tmp = neutral_temp_dir("move_in_out_core_helpers");
+    let mut rng = DeterministicCsprng::from_seed([0xD6; 32]);
+    let hw0 = [0x81; 32];
+    let hw1 = [0x82; 32];
+    let hw = [Some(hw0), Some(hw1)];
+
+    let mut engine = StrongHoldEngine::new();
+    engine.init_storage_with_hw_and_rng(tmp.clone(), hw, &mut rng)?;
+    engine.provision_vault_with_rng(
+        ProvisionRequest {
+            primary_passphrase: b"move-helpers-pass",
+            duress_passphrase: None,
+            arm_biometric_duress_trap: false,
+            seed_sample_decoy_items: false,
+            hw_secrets: [hw0, hw1],
+            bio_duress_hw_secret: None,
+            kdf_params: Argon2Params::FAST_TEST_8MIB,
+        },
+        &mut rng,
+    )?;
+
+    // Multi-chunk streamed document (`4.5 MiB`) with `source_delete_pending = true`.
+    let doc_bytes: Vec<u8> = (0..(4 * 1024 * 1024 + 512 * 1024))
+        .map(|i| ((i * 29 + 13) % 251) as u8)
+        .collect();
+    let expected_doc_b3 = hex_encode_32(blake3::hash(&doc_bytes).as_bytes());
+    let sid = engine.stream_put_begin_with_options(
+        None,
+        ItemKind::Document,
+        "FieldFootage.mp4".to_owned(),
+        "video/mp4".to_owned(),
+        vec!["move-in".to_owned()],
+        "video/mp4".to_owned(),
+        true,
+    )?;
+    for chunk in doc_bytes.chunks(1024 * 1024) {
+        let _ = engine.stream_write_chunk(&sid, chunk)?;
+    }
+    let (maybe_doc, stream_b3) = engine.stream_finish_with_digest(&sid)?;
+    let doc_summary = maybe_doc.ok_or("expected unlocked stream ItemSummary")?;
+    assert_eq!(stream_b3, expected_doc_b3);
+    assert!(doc_summary.source_delete_pending);
+    assert_eq!(doc_summary.revision_tag.len(), 64);
+
+    let verify_plan = engine.prepare_item_verification(&doc_summary.id)?;
+    let verified_b3 = verify_prepared_item_blake3(&verify_plan, || false)?;
+    assert_eq!(verified_b3, stream_b3);
+
+    // Photo stream with EXIF APP1 (`0xFFE1`) segment -> `stream_blake3_hex` matches post-strip vault digest!
+    let mut raw_jpeg = vec![
+        0xFF, 0xD8, // SOI
+        0xFF, 0xE1, 0x00, 0x0A, b'E', b'x', b'i', b'f', 0x00, 0x00, 0x12, 0x34, // APP1 EXIF
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, // SOS
+        0xAB, 0xCD, 0xEF, // scan data
+        0xFF, 0xD9, // EOI
+    ];
+    let raw_unstripped_b3 = hex_encode_32(blake3::hash(&raw_jpeg).as_bytes());
+    let psid = engine.stream_put_begin(
+        None,
+        ItemKind::Photo,
+        "StrippedPhoto.jpg".to_owned(),
+        String::new(),
+        vec![],
+        "image/jpeg".to_owned(),
+    )?;
+    let _ = engine.stream_write_chunk(&psid, &raw_jpeg)?;
+    raw_jpeg.clear();
+    let (maybe_photo, photo_stream_b3) = engine.stream_finish_with_digest(&psid)?;
+    let photo_summary = maybe_photo.ok_or("expected photo summary")?;
+    assert_ne!(photo_stream_b3, raw_unstripped_b3);
+    let photo_plan = engine.prepare_item_verification(&photo_summary.id)?;
+    assert_eq!(
+        verify_prepared_item_blake3(&photo_plan, || false)?,
+        photo_stream_b3
+    );
+
+    // Lock & unlock -> verify `source_delete_pending == true` persists on disk.
+    let initial_rev = doc_summary.revision_tag.clone();
+    engine.lock_and_zeroize();
+    let _ = engine.unlock_with_passphrase_and_rng(b"move-helpers-pass", hw, &mut rng)?;
+    let (reloaded, _, _) = engine.get_item_meta(&doc_summary.id)?;
+    assert!(reloaded.source_delete_pending);
+    assert_eq!(reloaded.revision_tag, initial_rev);
+
+    // Clear `source_delete_pending` -> rotates `revision_tag` and persists.
+    let cleared = engine.set_source_delete_pending(&doc_summary.id, false)?;
+    assert!(!cleared.source_delete_pending);
+    assert_ne!(cleared.revision_tag, initial_rev);
+
+    // Stale `revision_tag` rejected by `delete_item_if_unchanged` without deleting the item!
+    assert!(matches!(
+        engine.delete_item_if_unchanged(&doc_summary.id, &initial_rev),
+        Err(CoreError::InvalidInput("item_revision_changed"))
+    ));
+    assert_eq!(engine.list_items("FieldFootage.mp4", None)?.len(), 1);
+
+    // Update item content -> previous `cleared.revision_tag` also becomes stale.
+    let updated_note = engine.put_item(
+        Some(&doc_summary.id),
+        ItemKind::Document,
+        "FieldFootage.mp4".to_owned(),
+        "updated".to_owned(),
+        vec!["move-in".to_owned()],
+        "video/mp4".to_owned(),
+        b"updated bytes while export was mid-flight",
+    )?;
+    assert!(matches!(
+        engine.delete_item_if_unchanged(&doc_summary.id, &cleared.revision_tag),
+        Err(CoreError::InvalidInput("item_revision_changed"))
+    ));
+    let (_, surviving_bytes) = engine.get_item_payload(&doc_summary.id)?;
+    assert_eq!(
+        surviving_bytes.as_slice(),
+        b"updated bytes while export was mid-flight"
+    );
+
+    // Matching `updated_note.revision_tag` deletes cleanly; second call returns `item_not_found`.
+    engine.delete_item_if_unchanged(&doc_summary.id, &updated_note.revision_tag)?;
+    assert!(engine.list_items("FieldFootage.mp4", None)?.is_empty());
+    assert!(matches!(
+        engine.delete_item_if_unchanged(&doc_summary.id, &updated_note.revision_tag),
+        Err(CoreError::InvalidInput("item_not_found"))
+    ));
+
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
 }

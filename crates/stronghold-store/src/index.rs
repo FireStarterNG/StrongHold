@@ -20,7 +20,7 @@ pub const MAX_ITEM_PAYLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Maximum payload size readable or writable via legacy single-buffer RAM APIs (`64 MiB`).
 pub const MAX_IN_RAM_GET_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum on-disk byte size of a serialized `VaultCatalog` index block (`32 MiB`).
-const MAX_ENCODED_CATALOG_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_ENCODED_CATALOG_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum on-disk byte size of a single `4 MiB` (`1,035 * 4096 = 4,239,360 B`) encrypted payload `.blk`.
 const MAX_ENCODED_PAYLOAD_BLOCK_BYTES: usize =
     STREAM_CHUNK_PLAIN_MAX.div_ceil(PAGE_DATA_CAP) * PAGE_BYTES;
@@ -96,6 +96,10 @@ pub struct ItemSummary {
     pub size_bytes: u64,
     pub created_at_unix: u64,
     pub updated_at_unix: u64,
+    #[serde(default)]
+    pub source_delete_pending: bool,
+    #[serde(default)]
+    pub revision_tag: String,
 }
 
 /// Encrypted item record stored inside the compartment's in-RAM catalog.
@@ -113,13 +117,44 @@ pub struct VaultItemMeta {
     pub updated_at_unix: u64,
     /// Per-item 256-bit `DEK` wrapped under the compartment `VMK`.
     pub wrapped_dek: Vec<u8>,
-    /// Ordered `64 KiB` chunk `.blk` IDs holding the encrypted payload.
+    /// Ordered `64 KiB` / `4 MiB` chunk `.blk` IDs holding the encrypted payload.
     pub chunk_blocks: Vec<[u8; 16]>,
     /// Lowercase searchable text cached strictly inside encrypted index pages / unlocked RAM.
     pub search_body: String,
+    /// True when imported via "Move into vault" until post-verify source URI deletion is confirmed.
+    #[serde(default)]
+    pub source_delete_pending: bool,
 }
 
 impl VaultItemMeta {
+    /// Deterministic 64-character lowercase hex `BLAKE3` revision tag covering item identity,
+    /// payload size, timestamp, `source_delete_pending` state, `wrapped_dek`, and `chunk_blocks`.
+    #[must_use]
+    pub fn revision_tag(&self) -> String {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"stronghold.item.rev.v1\0");
+        hasher.update(&self.id_bytes);
+        hasher.update(&self.size_bytes.to_le_bytes());
+        hasher.update(&self.updated_at_unix.to_le_bytes());
+        hasher.update(&[u8::from(self.source_delete_pending)]);
+        hasher.update(&(self.wrapped_dek.len() as u64).to_le_bytes());
+        hasher.update(&self.wrapped_dek);
+        hasher.update(&(self.chunk_blocks.len() as u64).to_le_bytes());
+        for blk in &self.chunk_blocks {
+            hasher.update(blk);
+        }
+        let digest = hasher.finalize();
+        let bytes = digest.as_bytes();
+        let mut hi = [0u8; 16];
+        let mut lo = [0u8; 16];
+        hi.copy_from_slice(&bytes[..16]);
+        lo.copy_from_slice(&bytes[16..]);
+        let mut out = String::with_capacity(64);
+        out.push_str(&hex_encode_16(&hi));
+        out.push_str(&hex_encode_16(&lo));
+        out
+    }
+
     #[must_use]
     pub fn to_summary(&self) -> ItemSummary {
         ItemSummary {
@@ -132,6 +167,8 @@ impl VaultItemMeta {
             size_bytes: self.size_bytes,
             created_at_unix: self.created_at_unix,
             updated_at_unix: self.updated_at_unix,
+            source_delete_pending: self.source_delete_pending,
+            revision_tag: self.revision_tag(),
         }
     }
 
@@ -212,10 +249,10 @@ impl VaultCatalog {
         let idx_key = derive_subkey(vmk, vault_id, "catalog.index")?;
         let f = File::open(block_path(store_dir, index_block_id)).map_err(|_| StoreError::Io)?;
         let file_len = f.metadata().map_err(|_| StoreError::Io)?.len();
-        if file_len == 0
-            || file_len > (MAX_ENCODED_CATALOG_BYTES as u64)
-            || !file_len.is_multiple_of(PAGE_BYTES as u64)
-        {
+        if file_len > (MAX_ENCODED_CATALOG_BYTES as u64) {
+            return Err(StoreError::CatalogCapacityExceeded);
+        }
+        if file_len == 0 || !file_len.is_multiple_of(PAGE_BYTES as u64) {
             return Err(StoreError::CorruptFormat("catalog_block_size_bounds"));
         }
         let cap = usize::try_from(file_len)
@@ -224,10 +261,10 @@ impl VaultCatalog {
         f.take((MAX_ENCODED_CATALOG_BYTES as u64) + 1)
             .read_to_end(&mut raw)
             .map_err(|_| StoreError::Io)?;
-        if raw.is_empty()
-            || raw.len() > MAX_ENCODED_CATALOG_BYTES
-            || !raw.len().is_multiple_of(PAGE_BYTES)
-        {
+        if raw.len() > MAX_ENCODED_CATALOG_BYTES {
+            return Err(StoreError::CatalogCapacityExceeded);
+        }
+        if raw.is_empty() || !raw.len().is_multiple_of(PAGE_BYTES) {
             return Err(StoreError::CorruptFormat("catalog_block_size_bounds"));
         }
         let json_bytes = decode_pages(&idx_key, vault_id, index_block_id, &raw)?;
@@ -295,6 +332,49 @@ impl VaultCatalog {
         results
     }
 
+    /// Returns the deterministic 64-char hex `revision_tag` of `item_id` if present.
+    #[must_use]
+    pub fn item_revision_tag(&self, item_id: &[u8; 16]) -> Option<String> {
+        self.items
+            .iter()
+            .find(|it| &it.id_bytes == item_id)
+            .map(VaultItemMeta::revision_tag)
+    }
+
+    /// Updates `source_delete_pending` and `updated_at_unix` for `item_id` and persists atomically.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::ItemNotFound`] if `item_id` is absent or [`StoreError`] on save failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_source_delete_pending(
+        &mut self,
+        store_dir: &Path,
+        vault_id: &[u8; 32],
+        index_block_id: &[u8; 16],
+        vmk: &Key32,
+        item_id: &[u8; 16],
+        pending: bool,
+        now_unix: u64,
+        rng: &mut dyn Csprng,
+    ) -> Result<ItemSummary, StoreError> {
+        let pos = self
+            .items
+            .iter()
+            .position(|it| &it.id_bytes == item_id)
+            .ok_or(StoreError::ItemNotFound)?;
+        let prev_pending = self.items[pos].source_delete_pending;
+        let prev_updated = self.items[pos].updated_at_unix;
+        self.items[pos].source_delete_pending = pending;
+        self.items[pos].updated_at_unix = now_unix.max(prev_updated);
+        let summary = self.items[pos].to_summary();
+        if let Err(err) = self.save_to_disk(store_dir, vault_id, index_block_id, vmk, rng) {
+            self.items[pos].source_delete_pending = prev_pending;
+            self.items[pos].updated_at_unix = prev_updated;
+            return Err(err);
+        }
+        Ok(summary)
+    }
+
     /// Encrypts `payload` into `64 KiB` (`4096 B`-paged) `.blk` chunks under a fresh random `DEK`
     /// and inserts or updates the catalog entry.
     ///
@@ -314,6 +394,46 @@ impl VaultCatalog {
         tags: Vec<String>,
         mime_type: String,
         payload: &[u8],
+        now_unix: u64,
+        rng: &mut dyn Csprng,
+    ) -> Result<ItemSummary, StoreError> {
+        self.put_item_with_source_delete_pending(
+            store_dir,
+            vault_id,
+            index_block_id,
+            vmk,
+            existing_id,
+            kind,
+            title,
+            subtitle,
+            tags,
+            mime_type,
+            payload,
+            false,
+            now_unix,
+            rng,
+        )
+    }
+
+    /// Variant of [`Self::put_item`] recording initial `source_delete_pending` state.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if `payload.len() > 64 MiB` or encryption/disk I/O fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_item_with_source_delete_pending(
+        &mut self,
+        store_dir: &Path,
+        vault_id: &[u8; 32],
+        index_block_id: &[u8; 16],
+        vmk: &Key32,
+        existing_id: Option<[u8; 16]>,
+        kind: ItemKind,
+        title: String,
+        subtitle: String,
+        tags: Vec<String>,
+        mime_type: String,
+        payload: &[u8],
+        source_delete_pending: bool,
         now_unix: u64,
         rng: &mut dyn Csprng,
     ) -> Result<ItemSummary, StoreError> {
@@ -390,6 +510,7 @@ impl VaultCatalog {
             wrapped_dek,
             chunk_blocks: chunk_blocks.clone(),
             search_body,
+            source_delete_pending,
         };
         let summary = meta.to_summary();
         self.items.push(meta);
@@ -540,9 +661,55 @@ impl VaultCatalog {
         tags: Vec<String>,
         mime_type: String,
         dek: &Key32,
+        chunk_blocks: Vec<[u8; 16]>,
+        total_bytes: u64,
+        search_body: String,
+        now_unix: u64,
+        rng: &mut dyn Csprng,
+    ) -> Result<ItemSummary, StoreError> {
+        self.commit_prewritten_item_with_source_delete_pending(
+            store_dir,
+            vault_id,
+            index_block_id,
+            vmk,
+            existing_id,
+            kind,
+            title,
+            subtitle,
+            tags,
+            mime_type,
+            dek,
+            chunk_blocks,
+            total_bytes,
+            search_body,
+            false,
+            now_unix,
+            rng,
+        )
+    }
+
+    /// Variant of [`Self::commit_prewritten_item`] recording initial `source_delete_pending` state.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if `total_bytes > MAX_ITEM_PAYLOAD_BYTES` or catalog save fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_prewritten_item_with_source_delete_pending(
+        &mut self,
+        store_dir: &Path,
+        vault_id: &[u8; 32],
+        index_block_id: &[u8; 16],
+        vmk: &Key32,
+        existing_id: Option<[u8; 16]>,
+        kind: ItemKind,
+        title: String,
+        subtitle: String,
+        tags: Vec<String>,
+        mime_type: String,
+        dek: &Key32,
         mut chunk_blocks: Vec<[u8; 16]>,
         total_bytes: u64,
         search_body: String,
+        source_delete_pending: bool,
         now_unix: u64,
         rng: &mut dyn Csprng,
     ) -> Result<ItemSummary, StoreError> {
@@ -600,6 +767,7 @@ impl VaultCatalog {
             wrapped_dek,
             chunk_blocks: chunk_blocks.clone(),
             search_body: bounded_search_body,
+            source_delete_pending,
         };
         let summary = meta.to_summary();
         self.items.push(meta);
@@ -763,6 +931,7 @@ mod tests {
             wrapped_dek: vec![0xA5; 72],
             chunk_blocks: Vec::new(),
             search_body: "a".repeat(16_384),
+            source_delete_pending: false,
         }
     }
 
