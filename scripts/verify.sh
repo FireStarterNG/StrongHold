@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # Unified verification gate for local development, `.githooks/pre-commit` (`--fast`), and CI.
 # Usage: scripts/verify.sh [--fast] [--force]
-# - `--fast`: skips artifact/Lean packaging steps; if `.git/.verified-tree` (full gate) or
-#   `.git/.verified-fast-tree` (prior passing `--fast` / `VERIFY_ALLOW_NOT_RUN` gate) matches the
-#   composite key (`tree + dist/* + denylist + toolchains`, computed via a throwaway
-#   `GIT_OBJECT_DIRECTORY` so `0` loose objects enter `.git/objects`) and `git diff --quiet` holds,
-#   still runs `check-clean-room.sh`.
+# - `--fast`: skips artifact/Lean/Gradle packaging steps; if `.git/.verified-tree` (full gate) matches
+#   `full_key` or `.git/.verified-fast-tree` matches `fast_code_key` (all non-doc/non-root-markdown
+#   files + `dist/*` + denylist + toolchains, computed via throwaway `GIT_OBJECT_DIRECTORY` so `0`
+#   loose objects enter `.git/objects`) and `git diff --quiet` holds, runs `check_version_parity` +
+#   `check-clean-room.sh` without recompiling unchanged Rust crates.
 # - `--force`: runs all applicable checks unconditionally (bypassing both verification stamps).
-# - Full mode fails closed on missing Lean/APK/iOS-lib checks unless explicitly listed in
-#   `VERIFY_ALLOW_NOT_RUN` (comma-separated: `lean,apk,ios-lib`), writes `VERIFY_STATUS.md` from real
-#   exit codes, and stamps `.git/.verified-tree` only when `pre_key == post_key`,
-#   `VERIFY_ALLOW_NOT_RUN` is empty, and `CLEAN_ROOM_ALLOW_NO_DENYLIST != 1`.
+# - Full mode fails closed on missing Lean/Android-unit/APK/iOS-lib checks unless explicitly listed
+#   in `VERIFY_ALLOW_NOT_RUN` (comma-separated: `lean,android-unit,apk,ios-lib`), writes
+#   `VERIFY_STATUS.md` from real exit codes, and stamps `.git/.verified-tree` only when
+#   `pre_full_key == post_full_key`, `VERIFY_ALLOW_NOT_RUN` is empty, and
+#   `CLEAN_ROOM_ALLOW_NO_DENYLIST != 1`.
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
@@ -50,9 +51,10 @@ check_version_parity() {
   echo "version parity OK ($workspace_version / build $gradle_code)"
 }
 
-compute_verification_key() {
+# Prints "<full_key> <fast_code_key>" on stdout using a throwaway GIT_OBJECT_DIRECTORY.
+compute_verification_keys() {
   [[ -d .git ]] || return 1
-  local tmp_idx tmp_objs tree_hash="" extras
+  local tmp_idx tmp_objs full_tree="" code_tree="" extras
   tmp_idx="$(mktemp)"
   tmp_objs="$(mktemp -d)"
   if [[ -f .git/index ]]; then
@@ -63,34 +65,45 @@ compute_verification_key() {
   if GIT_INDEX_FILE="$tmp_idx" GIT_OBJECT_DIRECTORY="$tmp_objs" \
      GIT_ALTERNATE_OBJECT_DIRECTORIES="$PWD/.git/objects" \
      git add -A >/dev/null 2>&1; then
-    tree_hash="$(GIT_INDEX_FILE="$tmp_idx" GIT_OBJECT_DIRECTORY="$tmp_objs" \
+    full_tree="$(GIT_INDEX_FILE="$tmp_idx" GIT_OBJECT_DIRECTORY="$tmp_objs" \
+      GIT_ALTERNATE_OBJECT_DIRECTORIES="$PWD/.git/objects" \
+      git write-tree 2>/dev/null || true)"
+    GIT_INDEX_FILE="$tmp_idx" GIT_OBJECT_DIRECTORY="$tmp_objs" \
+      GIT_ALTERNATE_OBJECT_DIRECTORIES="$PWD/.git/objects" \
+      git rm -rf --cached --ignore-unmatch -- 'docs' ':(top)*.md' ':(top)LICENSE*' >/dev/null 2>&1 || true
+    code_tree="$(GIT_INDEX_FILE="$tmp_idx" GIT_OBJECT_DIRECTORY="$tmp_objs" \
       GIT_ALTERNATE_OBJECT_DIRECTORIES="$PWD/.git/objects" \
       git write-tree 2>/dev/null || true)"
   fi
   rm -rf "$tmp_idx" "$tmp_objs"
-  [[ -n "$tree_hash" ]] || return 1
+  [[ -n "$full_tree" && -n "$code_tree" ]] || return 1
   extras="$({
     find dist -type f -print0 2>/dev/null | sort -z | xargs -0r sha256sum
     sha256sum "${STRONGHOLD_DENYLIST:-$HOME/.config/stronghold/clean-room-denylist}" 2>/dev/null || true
     rustc -V 2>/dev/null || true
     lake --version 2>/dev/null || true
   } | sha256sum | cut -c1-16)"
-  printf '%s+%s\n' "$tree_hash" "$extras"
+  printf '%s+%s %s+%s\n' "$full_tree" "$extras" "$code_tree" "$extras"
 }
 
 stamp_file=".git/.verified-tree"
 fast_stamp_file=".git/.verified-fast-tree"
-pre_key="$(compute_verification_key || true)"
-if [[ "$fast_mode" -eq 1 && "$force_mode" -eq 0 && -n "$pre_key" ]] && git diff --quiet; then
-  for candidate_stamp in "$stamp_file" "$fast_stamp_file"; do
-    if [[ -f "$candidate_stamp" ]]; then
-      recorded_key="$(cat "$candidate_stamp" 2>/dev/null || true)"
-      if [[ "$recorded_key" == "$pre_key" ]]; then
-        echo "verify.sh (--fast): composite key $pre_key matched $candidate_stamp; running clean-room check only."
-        exec scripts/check-clean-room.sh
-      fi
-    fi
-  done
+pre_full_key=""
+pre_code_key=""
+read -r pre_full_key pre_code_key < <(compute_verification_keys || true)
+
+if [[ "$fast_mode" -eq 1 && "$force_mode" -eq 0 && -n "$pre_full_key" && -n "$pre_code_key" ]] && git diff --quiet; then
+  matched_stamp=""
+  if [[ -f "$stamp_file" && "$(cat "$stamp_file" 2>/dev/null || true)" == "$pre_full_key" ]]; then
+    matched_stamp="$stamp_file ($pre_full_key)"
+  elif [[ -f "$fast_stamp_file" && "$(cat "$fast_stamp_file" 2>/dev/null || true)" == "$pre_code_key" ]]; then
+    matched_stamp="$fast_stamp_file ($pre_code_key)"
+  fi
+  if [[ -n "$matched_stamp" ]]; then
+    echo "verify.sh (--fast): matched $matched_stamp; running version-parity & clean-room checks only."
+    check_version_parity || exit 1
+    exec scripts/check-clean-room.sh
+  fi
 fi
 
 overall_status=0
@@ -140,6 +153,12 @@ if [[ "$fast_mode" -eq 0 ]]; then
     gated_skip lean "lean4 build + Audit.lean (collectAxioms)" "lake toolchain not installed on host"
   fi
 
+  if [[ -x mobile/android/gradlew && -n "${ANDROID_HOME:-}" ]] && { [[ -n "${JAVA_HOME:-}" ]] || command -v java >/dev/null 2>&1; }; then
+    run_check "android jvm unit tests (testDebugUnitTest)" bash -c 'cd mobile/android && ./gradlew testDebugUnitTest --no-daemon'
+  else
+    gated_skip android-unit "android jvm unit tests (testDebugUnitTest)" "ANDROID_HOME or JDK not present"
+  fi
+
   if [[ -f "$expected_apk" && -n "${ANDROID_HOME:-}" ]]; then
     run_check "android apk audit (16 KiB ELF, zipalign, perms, cert)" scripts/check-apk.sh "$expected_apk"
   else
@@ -178,12 +197,14 @@ if [[ "$fast_mode" -eq 0 ]]; then
 fi
 
 if [[ "$overall_status" -eq 0 ]]; then
-  post_key="$(compute_verification_key || true)"
-  if [[ -n "$post_key" && "$post_key" == "$pre_key" && -d .git ]]; then
-    printf '%s\n' "$post_key" > "$fast_stamp_file"
+  post_full_key=""
+  post_code_key=""
+  read -r post_full_key post_code_key < <(compute_verification_keys || true)
+  if [[ -n "$post_full_key" && "$post_full_key" == "$pre_full_key" && -n "$post_code_key" && "$post_code_key" == "$pre_code_key" && -d .git ]]; then
+    printf '%s\n' "$post_code_key" > "$fast_stamp_file"
     if [[ "$fast_mode" -eq 0 && -z "${VERIFY_ALLOW_NOT_RUN:-}" && "${CLEAN_ROOM_ALLOW_NO_DENYLIST:-0}" != "1" ]]; then
-      printf '%s\n' "$post_key" > "$stamp_file"
-    elif [[ "$fast_mode" -eq 0 ]] || [[ -f "$stamp_file" && "$(cat "$stamp_file" 2>/dev/null || true)" != "$post_key" ]]; then
+      printf '%s\n' "$post_full_key" > "$stamp_file"
+    elif [[ "$fast_mode" -eq 0 ]] || [[ -f "$stamp_file" && "$(cat "$stamp_file" 2>/dev/null || true)" != "$post_full_key" ]]; then
       rm -f "$stamp_file" 2>/dev/null || true
     fi
   else

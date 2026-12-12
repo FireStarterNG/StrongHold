@@ -53,7 +53,7 @@ jobs:
         env:
           CLEAN_ROOM_DENYLIST: ${{ secrets.CLEAN_ROOM_DENYLIST }}
           CLEAN_ROOM_ALLOW_NO_DENYLIST: ${{ secrets.CLEAN_ROOM_DENYLIST == '' && '1' || '0' }}
-          VERIFY_ALLOW_NOT_RUN: "apk,ios-lib"
+          VERIFY_ALLOW_NOT_RUN: "android-unit,apk,ios-lib"
         run: ./scripts/verify.sh --force
 
       - name: Upload generated VERIFY_STATUS.md
@@ -141,7 +141,7 @@ jobs:
             echo "CHECK_RELEASE_CERT=0" >> "$GITHUB_ENV"
           fi
 
-          (cd mobile/android && ./gradlew assembleRelease --no-daemon)
+          (cd mobile/android && ./gradlew testDebugUnitTest assembleRelease --no-daemon)
 
       - name: Audit APK (16 KiB ELF PT_LOAD, zipalign -P 16, exact 3-permission allowlist, cert pin, clean-room)
         env:
@@ -187,20 +187,7 @@ jobs:
         run: brew install xcodegen
 
       - name: Cross-Compile stronghold-ffi Static Libraries (iPhoneOS & Simulator)
-        run: |
-          SEP=$(printf '\x1f')
-          FLAGS="--remap-path-prefix=${PWD}=/stronghold${SEP}--remap-path-prefix=${HOME}/.cargo=/cargo${SEP}--remap-path-prefix=${HOME}/.rustup=/rustup"
-          CARGO_ENCODED_RUSTFLAGS="$FLAGS" \
-            cargo rustc --release --locked -p stronghold-ffi --target aarch64-apple-ios --crate-type staticlib
-          CARGO_ENCODED_RUSTFLAGS="$FLAGS" \
-            cargo rustc --release --locked -p stronghold-ffi --target aarch64-apple-ios-sim --crate-type staticlib
-
-          mkdir -p dist/ios/iphoneos dist/ios/iphonesimulator
-          cp target/aarch64-apple-ios/release/libstronghold_ffi.a dist/ios/libstronghold_ffi.a
-          cp target/aarch64-apple-ios/release/libstronghold_ffi.a dist/ios/iphoneos/libstronghold_ffi.a
-          cp target/aarch64-apple-ios-sim/release/libstronghold_ffi.a dist/ios/iphonesimulator/libstronghold_ffi.a
-          cp mobile/ios/Sources/CStrongHoldFfi/include/stronghold_ffi.h dist/ios/stronghold_ffi.h
-          python3 -I -B scripts/audit-native.py dist/ios/libstronghold_ffi.a dist/ios/iphoneos/libstronghold_ffi.a dist/ios/iphonesimulator/libstronghold_ffi.a
+        run: ./scripts/build-ios-dist.sh
 
       - name: Generate Xcode Project & Build StrongHold IPA (AltStore / SideStore / Sideloadly)
         run: |
