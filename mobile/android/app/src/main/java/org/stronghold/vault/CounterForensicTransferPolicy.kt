@@ -72,18 +72,21 @@ object CounterForensicTransferPolicy {
     }
 
     /**
-     * `A1` stream import byte-length and `(SIZE, COLUMN_LAST_MODIFIED)` stability check executed
+     * `A1`/`B4` stream import byte-length and `(SIZE, COLUMN_LAST_MODIFIED)` stability check executed
      * after `InputStream` hits `EOF` and before `StreamFinish`.
      * Returns `null` when stable, or the user-facing error reason requiring `StreamAbort`.
      */
     fun validateStreamImportStability(
         declaredSize: Long?,
         preLastModified: Long?,
-        streamedBytes: Long,
         postSize: Long?,
-        postLastModified: Long?
+        postLastModified: Long?,
+        streamedBytes: Long
     ): String? {
         if (declaredSize != null && declaredSize >= 0L && streamedBytes != declaredSize) {
+            return "Source file size changed or truncated during import"
+        }
+        if (postSize != null && postSize >= 0L && streamedBytes != postSize) {
             return "Source file size changed or truncated during import"
         }
         if (declaredSize != null && declaredSize >= 0L && postSize != null && postSize >= 0L && postSize != declaredSize) {
@@ -96,15 +99,52 @@ object CounterForensicTransferPolicy {
     }
 
     /**
-     * `A2` neutral export filename (`stronghold-export.<ext>`), deriving `<ext>` strictly from
-     * `mimeType` or a sanitized trailing alphanumeric extension — never leaking item titles to
-     * `DocumentsUI` or `MediaProvider`.
+     * `B4` destructive Move-In authorization gate: returns `true` strictly when pre/post size,
+     * pre/post `COLUMN_LAST_MODIFIED`, `COLUMN_FLAGS`, and parent-directory `catalogDurable` are
+     * all non-null and confirmed. Any missing metadata automatically downgrades to Copy.
      */
-    fun neutralExportFileName(mimeType: String?, rawTitle: String = ""): String {
-        val fromMime = extensionFromMimeType(mimeType)
-        val ext = fromMime ?: sanitizedTrailingExtension(rawTitle) ?: "bin"
+    fun canAuthorizeDestructiveMoveIn(
+        declaredSize: Long?,
+        preLastModified: Long?,
+        postSize: Long?,
+        postLastModified: Long?,
+        documentFlags: Int?,
+        catalogDurable: Boolean?
+    ): Boolean =
+        declaredSize != null &&
+            declaredSize >= 0L &&
+            preLastModified != null &&
+            postSize != null &&
+            postSize >= 0L &&
+            postLastModified != null &&
+            documentFlags != null &&
+            catalogDurable == true
+
+    /**
+     * `B4` post-unlink cursor confirmation: returns `true` strictly when the provider threw a
+     * confirmed not-found exception or returned an opened cursor with `0` rows (`cursorCount == 0`).
+     * Null cursors (`cursorOpened == false`) or unexpected failures never falsely confirm deletion.
+     */
+    fun isSourceDeletionConfirmed(
+        cursorOpened: Boolean,
+        cursorCount: Int,
+        threwNotFound: Boolean
+    ): Boolean = threwNotFound || (cursorOpened && cursorCount == 0)
+
+    /**
+     * `A2`/`B4` neutral export filename (`stronghold-export.<ext>`), deriving `<ext>` strictly from
+     * `mimeType` and defaulting unknown/unmapped MIME types to `"bin"` — never deriving an extension
+     * from the plaintext vault item `title`.
+     */
+    fun suggestNeutralExportFileName(mimeType: String?): String {
+        val ext = extensionFromMimeType(mimeType) ?: "bin"
         return "stronghold-export.$ext"
     }
+
+    fun neutralExportFileName(
+        mimeType: String?,
+        @Suppress("UNUSED_PARAMETER") rawTitle: String = ""
+    ): String = suggestNeutralExportFileName(mimeType)
 
     private fun extensionFromMimeType(mimeType: String?): String? {
         val clean = mimeType?.trim()?.lowercase(Locale.US)?.substringBefore(';')?.trim()
@@ -133,16 +173,6 @@ object CounterForensicTransferPolicy {
             "application/x-tar" -> "tar"
             else -> null
         }
-    }
-
-    private fun sanitizedTrailingExtension(rawTitle: String): String? {
-        val trimmed = rawTitle.trim()
-        val dotIdx = trimmed.lastIndexOf('.')
-        if (dotIdx <= 0 || dotIdx == trimmed.length - 1) return null
-        val candidate = trimmed.substring(dotIdx + 1).lowercase(Locale.US)
-        if (candidate.length !in 1..8) return null
-        if (!candidate.all { it in 'a'..'z' || it in '0'..'9' }) return null
-        return candidate
     }
 
     fun isUsbDataActive(connected: Boolean, configured: Boolean, hostConnected: Boolean): Boolean =

@@ -157,34 +157,66 @@ class CounterForensicTransferPolicyTest {
     }
 
     @Test
-    fun streamImportStabilityGuardDetectsTruncatedBytesAndModifiedTimestamps() {
+    fun streamImportStabilityGuardCoversAllFiveDeclaredPostStreamedCombinationsAndTimestamps() {
+        // 1. (declared = 6, post = 6, streamed = 6) -> stable
         assertNull(
             CounterForensicTransferPolicy.validateStreamImportStability(
-                declaredSize = 10_485_760L,
+                declaredSize = 6L,
                 preLastModified = 1_700_000_123_000L,
-                streamedBytes = 10_485_760L,
-                postSize = 10_485_760L,
-                postLastModified = 1_700_000_123_000L
+                postSize = 6L,
+                postLastModified = 1_700_000_123_000L,
+                streamedBytes = 6L
             )
         )
-        // Unknown size provider (`declaredSize == null` or `-1`) passes when timestamp is unchanged.
-        assertNull(
-            CounterForensicTransferPolicy.validateStreamImportStability(
-                declaredSize = -1L,
-                preLastModified = null,
-                streamedBytes = 4096L,
-                postSize = -1L,
-                postLastModified = null
-            )
-        )
-        // Short / truncated stream read vs declared size -> rejected (`StreamAbort`).
+        // 2. (declared = 6, post = 6, streamed = 3) -> short stream read rejected
         assertNotNull(
             CounterForensicTransferPolicy.validateStreamImportStability(
-                declaredSize = 10_485_760L,
+                declaredSize = 6L,
                 preLastModified = 1_700_000_123_000L,
-                streamedBytes = 4_194_304L,
-                postSize = 10_485_760L,
-                postLastModified = 1_700_000_123_000L
+                postSize = 6L,
+                postLastModified = 1_700_000_123_000L,
+                streamedBytes = 3L
+            )
+        )
+        // 3. (declared = null, post = 6, streamed = 3) -> postSize mismatch rejected independently!
+        assertNotNull(
+            CounterForensicTransferPolicy.validateStreamImportStability(
+                declaredSize = null,
+                preLastModified = null,
+                postSize = 6L,
+                postLastModified = null,
+                streamedBytes = 3L
+            )
+        )
+        // 4. (declared = 6, post = null, streamed = 3) -> declaredSize mismatch rejected independently!
+        assertNotNull(
+            CounterForensicTransferPolicy.validateStreamImportStability(
+                declaredSize = 6L,
+                preLastModified = null,
+                postSize = null,
+                postLastModified = null,
+                streamedBytes = 3L
+            )
+        )
+        // 5. (declared = null, post = null, streamed = 3) -> unknown size passes Copy stability
+        //    (while `canAuthorizeDestructiveMoveIn` rejects destructive Move In!)
+        assertNull(
+            CounterForensicTransferPolicy.validateStreamImportStability(
+                declaredSize = null,
+                preLastModified = null,
+                postSize = null,
+                postLastModified = null,
+                streamedBytes = 3L
+            )
+        )
+        // Concurrent size growth (declared = 6, post = 8, streamed = 6) -> rejected
+        assertNotNull(
+            CounterForensicTransferPolicy.validateStreamImportStability(
+                declaredSize = 6L,
+                preLastModified = 1_700_000_123_000L,
+                postSize = 8L,
+                postLastModified = 1_700_000_123_000L,
+                streamedBytes = 6L
             )
         )
         // Concurrent timestamp modification mid-read -> rejected (`StreamAbort`).
@@ -192,34 +224,178 @@ class CounterForensicTransferPolicyTest {
             CounterForensicTransferPolicy.validateStreamImportStability(
                 declaredSize = 10_485_760L,
                 preLastModified = 1_700_000_123_000L,
-                streamedBytes = 10_485_760L,
                 postSize = 10_485_760L,
-                postLastModified = 1_700_000_124_000L
+                postLastModified = 1_700_000_124_000L,
+                streamedBytes = 10_485_760L
             )
         )
     }
 
     @Test
-    fun neutralExportFileNameNeverLeaksItemTitle() {
-        val leakedCandidate = CounterForensicTransferPolicy.neutralExportFileName(
+    fun canAuthorizeDestructiveMoveInRequiresAllMetadataAndCatalogDurability() {
+        assertTrue(
+            CounterForensicTransferPolicy.canAuthorizeDestructiveMoveIn(
+                declaredSize = 4096L,
+                preLastModified = 1_700_000_000_000L,
+                postSize = 4096L,
+                postLastModified = 1_700_000_000_000L,
+                documentFlags = CounterForensicTransferPolicy.DOC_FLAG_SUPPORTS_DELETE,
+                catalogDurable = true
+            )
+        )
+
+        // Reject any null metadata field, negative size, or `catalogDurable = false`
+        assertFalse(
+            CounterForensicTransferPolicy.canAuthorizeDestructiveMoveIn(
+                declaredSize = null,
+                preLastModified = 1_700_000_000_000L,
+                postSize = 4096L,
+                postLastModified = 1_700_000_000_000L,
+                documentFlags = CounterForensicTransferPolicy.DOC_FLAG_SUPPORTS_DELETE,
+                catalogDurable = true
+            )
+        )
+        assertFalse(
+            CounterForensicTransferPolicy.canAuthorizeDestructiveMoveIn(
+                declaredSize = -1L,
+                preLastModified = 1_700_000_000_000L,
+                postSize = 4096L,
+                postLastModified = 1_700_000_000_000L,
+                documentFlags = CounterForensicTransferPolicy.DOC_FLAG_SUPPORTS_DELETE,
+                catalogDurable = true
+            )
+        )
+        assertFalse(
+            CounterForensicTransferPolicy.canAuthorizeDestructiveMoveIn(
+                declaredSize = 4096L,
+                preLastModified = null,
+                postSize = 4096L,
+                postLastModified = 1_700_000_000_000L,
+                documentFlags = CounterForensicTransferPolicy.DOC_FLAG_SUPPORTS_DELETE,
+                catalogDurable = true
+            )
+        )
+        assertFalse(
+            CounterForensicTransferPolicy.canAuthorizeDestructiveMoveIn(
+                declaredSize = 4096L,
+                preLastModified = 1_700_000_000_000L,
+                postSize = null,
+                postLastModified = 1_700_000_000_000L,
+                documentFlags = CounterForensicTransferPolicy.DOC_FLAG_SUPPORTS_DELETE,
+                catalogDurable = true
+            )
+        )
+        assertFalse(
+            CounterForensicTransferPolicy.canAuthorizeDestructiveMoveIn(
+                declaredSize = 4096L,
+                preLastModified = 1_700_000_000_000L,
+                postSize = 4096L,
+                postLastModified = null,
+                documentFlags = CounterForensicTransferPolicy.DOC_FLAG_SUPPORTS_DELETE,
+                catalogDurable = true
+            )
+        )
+        assertFalse(
+            CounterForensicTransferPolicy.canAuthorizeDestructiveMoveIn(
+                declaredSize = 4096L,
+                preLastModified = 1_700_000_000_000L,
+                postSize = 4096L,
+                postLastModified = 1_700_000_000_000L,
+                documentFlags = null,
+                catalogDurable = true
+            )
+        )
+        assertFalse(
+            CounterForensicTransferPolicy.canAuthorizeDestructiveMoveIn(
+                declaredSize = 4096L,
+                preLastModified = 1_700_000_000_000L,
+                postSize = 4096L,
+                postLastModified = 1_700_000_000_000L,
+                documentFlags = CounterForensicTransferPolicy.DOC_FLAG_SUPPORTS_DELETE,
+                catalogDurable = false
+            )
+        )
+    }
+
+    @Test
+    fun missingDurabilityConfirmationKeepsTheOriginal() {
+        assertFalse(
+            CounterForensicTransferPolicy.canAuthorizeDestructiveMoveIn(
+                declaredSize = 4096L,
+                preLastModified = 1_700_000_000_000L,
+                postSize = 4096L,
+                postLastModified = 1_700_000_000_000L,
+                documentFlags = CounterForensicTransferPolicy.DOC_FLAG_SUPPORTS_DELETE,
+                catalogDurable = null
+            )
+        )
+    }
+
+    @Test
+    fun isSourceDeletionConfirmedRejectsNullCursorAndRemainingRows() {
+        // Null cursor (`cursorOpened = false`) without not-found exception -> NOT confirmed
+        assertFalse(
+            CounterForensicTransferPolicy.isSourceDeletionConfirmed(
+                cursorOpened = false,
+                cursorCount = 0,
+                threwNotFound = false
+            )
+        )
+        // Opened cursor still reporting 1+ row -> NOT confirmed
+        assertFalse(
+            CounterForensicTransferPolicy.isSourceDeletionConfirmed(
+                cursorOpened = true,
+                cursorCount = 1,
+                threwNotFound = false
+            )
+        )
+        // Opened cursor with 0 rows -> confirmed
+        assertTrue(
+            CounterForensicTransferPolicy.isSourceDeletionConfirmed(
+                cursorOpened = true,
+                cursorCount = 0,
+                threwNotFound = false
+            )
+        )
+        // Provider threw FileNotFoundException / revoked grant -> confirmed
+        assertTrue(
+            CounterForensicTransferPolicy.isSourceDeletionConfirmed(
+                cursorOpened = false,
+                cursorCount = -1,
+                threwNotFound = true
+            )
+        )
+    }
+
+    @Test
+    fun neutralExportFileNameNeverLeaksItemTitleOrTitleExtension() {
+        val mappedPdf = CounterForensicTransferPolicy.neutralExportFileName(
             mimeType = "application/pdf",
             rawTitle = "Whistleblower-Court-Filing-2026.pdf"
         )
-        assertEquals("stronghold-export.pdf", leakedCandidate)
-        assertFalse(leakedCandidate.contains("Whistleblower", ignoreCase = true))
+        assertEquals("stronghold-export.pdf", mappedPdf)
+        assertFalse(mappedPdf.contains("Whistleblower", ignoreCase = true))
 
+        // Unknown / generic MIME types MUST default strictly to `stronghold-export.bin`
+        // even when `rawTitle` ends in `.pdf`, `.jpg`, or `.mkv`.
         assertEquals(
-            "stronghold-export.mkv",
+            "stronghold-export.bin",
             CounterForensicTransferPolicy.neutralExportFileName(
                 mimeType = "application/octet-stream",
-                rawTitle = "ConfidentialSourceInterview.MKV"
+                rawTitle = "ConfidentialFiling.pdf"
             )
         )
         assertEquals(
             "stronghold-export.bin",
             CounterForensicTransferPolicy.neutralExportFileName(
-                mimeType = "application/octet-stream",
-                rawTitle = "SensitiveNoExtensionSecret"
+                mimeType = null,
+                rawTitle = "SourcePhoto.jpg"
+            )
+        )
+        assertEquals(
+            "stronghold-export.bin",
+            CounterForensicTransferPolicy.suggestNeutralExportFileName(
+                mimeType = "application/x-custom-unknown"
             )
         )
     }

@@ -178,7 +178,7 @@ struct VaultHomeView: View {
                     .buttonStyle(.bordered)
 
                     Button {
-                        privacyShield.beginDocumentPickerFlow()
+                        privacyShield.beginSystemFilePickerGrace()
                         showDocumentImporter = true
                     } label: {
                         Label("File", systemImage: "doc.fill.badge.plus")
@@ -186,6 +186,7 @@ struct VaultHomeView: View {
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
+                    .disabled(viewModel.busy)
                 }
                 .padding(.horizontal)
 
@@ -262,20 +263,42 @@ struct VaultHomeView: View {
             isPresented: $showDocumentImporter,
             allowedContentTypes: [.item]
         ) { result in
-            privacyShield.endDocumentPickerFlow()
-            if case .success(let url) = result {
+            privacyShield.endSystemFilePickerGrace()
+            switch result {
+            case .success(let url):
                 viewModel.importDocumentURL(url)
+            case .failure:
+                viewModel.handleDocumentPickerCancelled()
+            }
+        }
+        .onChange(of: showDocumentImporter) { _, presented in
+            if !presented {
+                viewModel.handleDocumentPickerCancelled()
+                privacyShield.endSystemFilePickerGrace()
             }
         }
         .fileImporter(
             isPresented: $showShvaultImporter,
             allowedContentTypes: [.item, .data]
         ) { result in
-            privacyShield.endDocumentPickerFlow()
+            privacyShield.endSystemFilePickerGrace()
             let pw = pendingShvaultImportPassphrase
             pendingShvaultImportPassphrase = nil
-            if case .success(let url) = result {
+            switch result {
+            case .success(let url):
                 viewModel.importShvaultURL(url, exportPassphrase: pw)
+            case .failure:
+                viewModel.handleDocumentPickerCancelled()
+            }
+        }
+        .onChange(of: showShvaultImporter) { _, presented in
+            if !presented {
+                privacyShield.endSystemFilePickerGrace()
+                DispatchQueue.main.async {
+                    if !showShvaultImporter {
+                        pendingShvaultImportPassphrase = nil
+                    }
+                }
             }
         }
         .fileExporter(
@@ -284,10 +307,19 @@ struct VaultHomeView: View {
             contentType: .data,
             defaultFilename: "stronghold-dead-drop.shvault"
         ) { result in
-            privacyShield.endDocumentPickerFlow()
+            privacyShield.endSystemFilePickerGrace()
             viewModel.exportDocument = nil
-            if case .success = result {
+            switch result {
+            case .success:
                 viewModel.transientMessage = "Exported signed ML-KEM-768 + ML-DSA-65 .shvault archive."
+            case .failure:
+                viewModel.handleDocumentPickerCancelled()
+            }
+        }
+        .onChange(of: viewModel.isShowingFileExporter) { _, presented in
+            if !presented {
+                viewModel.handleDocumentPickerCancelled()
+                privacyShield.endSystemFilePickerGrace()
             }
         }
         .sheet(isPresented: $showNewNoteSheet) {
@@ -321,7 +353,7 @@ struct VaultHomeView: View {
                 },
                 onStreamExportFile: { itemId in
                     viewModel.streamExportItemToDocumentPicker(id: itemId) {
-                        privacyShield.beginDocumentPickerFlow()
+                        privacyShield.beginSystemFilePickerGrace()
                     }
                 }
             )
@@ -329,13 +361,13 @@ struct VaultHomeView: View {
         .sheet(
             isPresented: $viewModel.isShowingStreamFileExporter,
             onDismiss: {
-                privacyShield.endDocumentPickerFlow()
+                privacyShield.endSystemFilePickerGrace()
                 viewModel.finishStreamExportPicker(completed: false)
             }
         ) {
             if let exportURL = viewModel.pendingStreamExportURL {
                 IosStreamedExportPickerSheet(exportURL: exportURL) { completed in
-                    privacyShield.endDocumentPickerFlow()
+                    privacyShield.endSystemFilePickerGrace()
                     viewModel.finishStreamExportPicker(completed: completed)
                 }
             }
@@ -351,7 +383,6 @@ struct VaultHomeView: View {
                 onExport: { recipientPk, exportPass in
                     let targetId = singleExportItemId
                     showPqDeadDropSheet = false
-                    privacyShield.beginDocumentPickerFlow()
                     viewModel.prepareShvaultExport(
                         singleItemId: targetId,
                         recipientPqPubkeyB64: recipientPk,
@@ -361,7 +392,7 @@ struct VaultHomeView: View {
                 onImport: { exportPass in
                     pendingShvaultImportPassphrase = exportPass
                     showPqDeadDropSheet = false
-                    privacyShield.beginDocumentPickerFlow()
+                    privacyShield.beginSystemFilePickerGrace()
                     showShvaultImporter = true
                 }
             )

@@ -63,6 +63,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -74,23 +76,42 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.stronghold.vault.ActiveItemDetail
 import org.stronghold.vault.CounterForensicTransferPolicy
+import org.stronghold.vault.CredentialEditorDraft
 import org.stronghold.vault.CredentialPayload
+import org.stronghold.vault.NoteEditorDraft
 import org.stronghold.vault.StrongHoldUiState
 import org.stronghold.vault.VaultItemKind
 import org.stronghold.vault.VaultItemSummary
+
+private fun Modifier.forwardDialogInteractions(onUserInteraction: () -> Unit): Modifier =
+    this.pointerInput(onUserInteraction) {
+        awaitPointerEventScope {
+            while (true) {
+                awaitPointerEvent(PointerEventPass.Initial)
+                onUserInteraction()
+            }
+        }
+    }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun VaultHomeScreen(
     state: StrongHoldUiState,
+    onUserInteraction: () -> Unit,
     onLockNow: () -> Unit,
     onSearchAndFilter: (query: String, category: VaultItemKind?) -> Unit,
     onToggleMoveIntoVault: (enabled: Boolean) -> Unit,
     onMarkSourceDeleteResolved: (itemId: String) -> Unit,
     onOpenItem: (itemId: String) -> Unit,
     onCloseDetail: () -> Unit,
-    onSaveNote: (id: String?, title: String, subtitle: String, tagsCsv: String, body: String) -> Unit,
-    onSaveCredential: (id: String?, title: String, tagsCsv: String, cred: CredentialPayload) -> Unit,
+    onOpenNoteEditor: (existingSummary: VaultItemSummary?, initialBody: String) -> Unit,
+    onUpdateNoteDraft: (NoteEditorDraft) -> Unit,
+    onDismissNoteEditor: () -> Unit,
+    onCommitNoteDraft: () -> Unit,
+    onOpenCredentialEditor: (existingSummary: VaultItemSummary?, initialCredential: CredentialPayload) -> Unit,
+    onUpdateCredentialDraft: (CredentialEditorDraft) -> Unit,
+    onDismissCredentialEditor: () -> Unit,
+    onCommitCredentialDraft: () -> Unit,
     onPickPhotoToImport: () -> Unit,
     onPickDocumentToImport: () -> Unit,
     onDeleteItem: (id: String) -> Unit,
@@ -104,8 +125,6 @@ fun VaultHomeScreen(
     onRequestImportShvaultFile: (exportPassphrase: String?) -> Unit,
     onDismissMessages: () -> Unit
 ) {
-    var showNewNoteDialog by remember { mutableStateOf(false) }
-    var showNewCredentialDialog by remember { mutableStateOf(false) }
     var showShvaultSheet by remember { mutableStateOf(false) }
     var shvaultSingleItemId by remember { mutableStateOf<String?>(null) }
     var pendingMoveOutConfirmItemId by remember { mutableStateOf<String?>(null) }
@@ -129,6 +148,7 @@ fun VaultHomeScreen(
                 },
                 actions = {
                     IconButton(
+                        enabled = !state.busy,
                         onClick = {
                             shvaultSingleItemId = null
                             showShvaultSheet = true
@@ -233,7 +253,10 @@ fun VaultHomeScreen(
 
             OutlinedTextField(
                 value = state.searchQuery,
-                onValueChange = { q -> onSearchAndFilter(q, state.selectedCategory) },
+                onValueChange = { q ->
+                    onUserInteraction()
+                    onSearchAndFilter(q, state.selectedCategory)
+                },
                 placeholder = { Text("Search encrypted in-RAM index...") },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                 singleLine = true,
@@ -271,7 +294,8 @@ fun VaultHomeScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 FilledTonalButton(
-                    onClick = { showNewNoteDialog = true },
+                    onClick = { onOpenNoteEditor(null, "") },
+                    enabled = !state.busy,
                     modifier = Modifier.weight(1f)
                 ) {
                     Icon(Icons.AutoMirrored.Filled.NoteAdd, contentDescription = null)
@@ -279,7 +303,8 @@ fun VaultHomeScreen(
                     Text("Note", maxLines = 1)
                 }
                 FilledTonalButton(
-                    onClick = { showNewCredentialDialog = true },
+                    onClick = { onOpenCredentialEditor(null, CredentialPayload(username = "", secret = "")) },
+                    enabled = !state.busy,
                     modifier = Modifier.weight(1f)
                 ) {
                     Icon(Icons.Default.Key, contentDescription = null)
@@ -288,6 +313,7 @@ fun VaultHomeScreen(
                 }
                 FilledTonalButton(
                     onClick = onPickPhotoToImport,
+                    enabled = !state.busy,
                     modifier = Modifier.weight(1f)
                 ) {
                     Icon(Icons.Default.Image, contentDescription = null)
@@ -296,6 +322,7 @@ fun VaultHomeScreen(
                 }
                 FilledTonalButton(
                     onClick = onPickDocumentToImport,
+                    enabled = !state.busy,
                     modifier = Modifier.weight(1f)
                 ) {
                     Icon(Icons.Default.UploadFile, contentDescription = null)
@@ -304,7 +331,7 @@ fun VaultHomeScreen(
                 }
             }
 
-            // A7: Verified "Move Into Vault" Toggle (ON by default for unlocked File/Video imports)
+            // A7/B4: Verified "Move Into Vault" Toggle (OFF / Copy by default; 1-tap opt-in Move for local Files/Videos)
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 modifier = Modifier.fillMaxWidth()
@@ -323,7 +350,7 @@ fun VaultHomeScreen(
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "Local Files/Videos only (100% BLAKE3 verified first; Photos & Quick-Drop copy only)",
+                            text = "Off = safe Copy default; On = 100% BLAKE3 verify & unlink local Files/Videos (Photos & Quick-Drop copy only)",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -331,6 +358,7 @@ fun VaultHomeScreen(
                     Spacer(Modifier.width(8.dp))
                     Switch(
                         checked = state.moveIntoVaultEnabled,
+                        enabled = !state.busy,
                         onCheckedChange = onToggleMoveIntoVault
                     )
                 }
@@ -367,129 +395,136 @@ fun VaultHomeScreen(
         }
     }
 
-    if (showNewNoteDialog) {
+    val activeNoteDraft = state.noteEditorDraft
+    if (activeNoteDraft != null) {
         NoteEditorDialog(
-            initialSummary = null,
-            initialBody = "",
-            onDismiss = { showNewNoteDialog = false },
-            onSave = { title, sub, tags, body ->
-                showNewNoteDialog = false
-                onSaveNote(null, title, sub, tags, body)
-            }
+            draft = activeNoteDraft,
+            onUserInteraction = onUserInteraction,
+            onUpdateDraft = onUpdateNoteDraft,
+            onDismiss = onDismissNoteEditor,
+            onSave = onCommitNoteDraft
         )
     }
 
-    if (showNewCredentialDialog) {
+    val activeCredDraft = state.credentialEditorDraft
+    if (activeCredDraft != null) {
         CredentialEditorDialog(
-            initialSummary = null,
-            initialCredential = CredentialPayload(username = "", secret = ""),
-            onDismiss = { showNewCredentialDialog = false },
-            onSave = { title, tags, cred ->
-                showNewCredentialDialog = false
-                onSaveCredential(null, title, tags, cred)
-            }
+            draft = activeCredDraft,
+            onUserInteraction = onUserInteraction,
+            onUpdateDraft = onUpdateCredentialDraft,
+            onDismiss = onDismissCredentialEditor,
+            onSave = onCommitCredentialDraft
         )
     }
 
     // Active In-RAM Viewer / Editor Sheet (0 temp files on flash!)
-    when (val detail = state.activeDetail) {
-        is ActiveItemDetail.NoteDetail -> {
-            NoteDetailSheet(
-                detail = detail,
-                onDismiss = onCloseDetail,
-                onMarkSourceResolved = { onMarkSourceDeleteResolved(detail.summary.id) },
-                onSave = { title, sub, tags, body ->
-                    onSaveNote(detail.summary.id, title, sub, tags, body)
-                },
-                onExportSingle = {
-                    onCloseDetail()
-                    shvaultSingleItemId = detail.summary.id
-                    showShvaultSheet = true
-                },
-                onDelete = { onDeleteItem(detail.summary.id) }
-            )
+    val editorDialogOpen = activeNoteDraft != null || activeCredDraft != null
+    if (!editorDialogOpen) {
+        when (val detail = state.activeDetail) {
+            is ActiveItemDetail.NoteDetail -> {
+                NoteDetailSheet(
+                    detail = detail,
+                    onUserInteraction = onUserInteraction,
+                    onDismiss = onCloseDetail,
+                    onMarkSourceResolved = { onMarkSourceDeleteResolved(detail.summary.id) },
+                    onEdit = {
+                        onOpenNoteEditor(detail.summary, detail.markdownBody)
+                    },
+                    onExportSingle = {
+                        onCloseDetail()
+                        shvaultSingleItemId = detail.summary.id
+                        showShvaultSheet = true
+                    },
+                    onDelete = { onDeleteItem(detail.summary.id) }
+                )
+            }
+            is ActiveItemDetail.CredentialDetail -> {
+                CredentialDetailSheet(
+                    detail = detail,
+                    onUserInteraction = onUserInteraction,
+                    onDismiss = onCloseDetail,
+                    onMarkSourceResolved = { onMarkSourceDeleteResolved(detail.summary.id) },
+                    onCopySensitive = onCopySensitive,
+                    onEdit = {
+                        onOpenCredentialEditor(detail.summary, detail.credential)
+                    },
+                    onExportSingle = {
+                        onCloseDetail()
+                        shvaultSingleItemId = detail.summary.id
+                        showShvaultSheet = true
+                    },
+                    onDelete = { onDeleteItem(detail.summary.id) }
+                )
+            }
+            is ActiveItemDetail.PhotoDetail -> {
+                PhotoDetailSheet(
+                    detail = detail,
+                    onUserInteraction = onUserInteraction,
+                    onDismiss = onCloseDetail,
+                    onMarkSourceResolved = { onMarkSourceDeleteResolved(detail.summary.id) },
+                    onStreamExport = {
+                        onCloseDetail()
+                        onStreamExportItem(detail.summary.id)
+                    },
+                    onMoveOut = {
+                        pendingMoveOutConfirmItemId = detail.summary.id
+                    },
+                    onExportSingle = {
+                        onCloseDetail()
+                        shvaultSingleItemId = detail.summary.id
+                        showShvaultSheet = true
+                    },
+                    onDelete = { onDeleteItem(detail.summary.id) }
+                )
+            }
+            is ActiveItemDetail.DocumentDetail -> {
+                DocumentDetailSheet(
+                    detail = detail,
+                    onUserInteraction = onUserInteraction,
+                    onDismiss = onCloseDetail,
+                    onMarkSourceResolved = { onMarkSourceDeleteResolved(detail.summary.id) },
+                    onSelectPdfPage = onSelectPdfPage,
+                    onStreamExport = {
+                        onCloseDetail()
+                        onStreamExportItem(detail.summary.id)
+                    },
+                    onMoveOut = {
+                        pendingMoveOutConfirmItemId = detail.summary.id
+                    },
+                    onExportSingle = {
+                        onCloseDetail()
+                        shvaultSingleItemId = detail.summary.id
+                        showShvaultSheet = true
+                    },
+                    onDelete = { onDeleteItem(detail.summary.id) }
+                )
+            }
+            is ActiveItemDetail.LargeFileDetail -> {
+                LargeFileDetailSheet(
+                    detail = detail,
+                    onUserInteraction = onUserInteraction,
+                    onDismiss = onCloseDetail,
+                    onMarkSourceResolved = { onMarkSourceDeleteResolved(detail.summary.id) },
+                    onVerifyIntegrity = { onVerifyLargeItemIntegrity(detail.summary.id) },
+                    onCopyPublic = onCopyPublic,
+                    onStreamExport = {
+                        onCloseDetail()
+                        onStreamExportItem(detail.summary.id)
+                    },
+                    onMoveOut = {
+                        pendingMoveOutConfirmItemId = detail.summary.id
+                    },
+                    onDelete = { onDeleteItem(detail.summary.id) }
+                )
+            }
+            null -> Unit
         }
-        is ActiveItemDetail.CredentialDetail -> {
-            CredentialDetailSheet(
-                detail = detail,
-                onDismiss = onCloseDetail,
-                onMarkSourceResolved = { onMarkSourceDeleteResolved(detail.summary.id) },
-                onCopySensitive = onCopySensitive,
-                onSave = { title, tags, cred ->
-                    onSaveCredential(detail.summary.id, title, tags, cred)
-                },
-                onExportSingle = {
-                    onCloseDetail()
-                    shvaultSingleItemId = detail.summary.id
-                    showShvaultSheet = true
-                },
-                onDelete = { onDeleteItem(detail.summary.id) }
-            )
-        }
-        is ActiveItemDetail.PhotoDetail -> {
-            PhotoDetailSheet(
-                detail = detail,
-                onDismiss = onCloseDetail,
-                onMarkSourceResolved = { onMarkSourceDeleteResolved(detail.summary.id) },
-                onStreamExport = {
-                    onCloseDetail()
-                    onStreamExportItem(detail.summary.id)
-                },
-                onMoveOut = {
-                    pendingMoveOutConfirmItemId = detail.summary.id
-                },
-                onExportSingle = {
-                    onCloseDetail()
-                    shvaultSingleItemId = detail.summary.id
-                    showShvaultSheet = true
-                },
-                onDelete = { onDeleteItem(detail.summary.id) }
-            )
-        }
-        is ActiveItemDetail.DocumentDetail -> {
-            DocumentDetailSheet(
-                detail = detail,
-                onDismiss = onCloseDetail,
-                onMarkSourceResolved = { onMarkSourceDeleteResolved(detail.summary.id) },
-                onSelectPdfPage = onSelectPdfPage,
-                onStreamExport = {
-                    onCloseDetail()
-                    onStreamExportItem(detail.summary.id)
-                },
-                onMoveOut = {
-                    pendingMoveOutConfirmItemId = detail.summary.id
-                },
-                onExportSingle = {
-                    onCloseDetail()
-                    shvaultSingleItemId = detail.summary.id
-                    showShvaultSheet = true
-                },
-                onDelete = { onDeleteItem(detail.summary.id) }
-            )
-        }
-        is ActiveItemDetail.LargeFileDetail -> {
-            LargeFileDetailSheet(
-                detail = detail,
-                onDismiss = onCloseDetail,
-                onMarkSourceResolved = { onMarkSourceDeleteResolved(detail.summary.id) },
-                onVerifyIntegrity = { onVerifyLargeItemIntegrity(detail.summary.id) },
-                onCopyPublic = onCopyPublic,
-                onStreamExport = {
-                    onCloseDetail()
-                    onStreamExportItem(detail.summary.id)
-                },
-                onMoveOut = {
-                    pendingMoveOutConfirmItemId = detail.summary.id
-                },
-                onDelete = { onDeleteItem(detail.summary.id) }
-            )
-        }
-        null -> Unit
     }
 
     val confirmMoveOutId = pendingMoveOutConfirmItemId
     if (confirmMoveOutId != null) {
         AlertDialog(
+            modifier = Modifier.forwardDialogInteractions(onUserInteraction),
             onDismissRequest = { pendingMoveOutConfirmItemId = null },
             title = { Text("Move Out (Export & Shred Vault Copy)?") },
             text = {
@@ -521,6 +556,8 @@ fun VaultHomeScreen(
             fingerprintHex = state.status.pqKemFingerprintHex,
             ownPublicKeyB64 = state.status.pqKemPublicKeyB64,
             singleItemId = shvaultSingleItemId,
+            busy = state.busy,
+            onUserInteraction = onUserInteraction,
             onDismiss = { showShvaultSheet = false },
             onCopyPublic = onCopyPublic,
             onExport = { recipientPk, passphrase ->
@@ -614,51 +651,60 @@ private fun VaultItemCard(
 
 @Composable
 private fun NoteEditorDialog(
-    initialSummary: VaultItemSummary?,
-    initialBody: String,
+    draft: NoteEditorDraft,
+    onUserInteraction: () -> Unit,
+    onUpdateDraft: (NoteEditorDraft) -> Unit,
     onDismiss: () -> Unit,
-    onSave: (title: String, subtitle: String, tagsCsv: String, body: String) -> Unit
+    onSave: () -> Unit
 ) {
-    var title by remember { mutableStateOf(initialSummary?.title.orEmpty()) }
-    var subtitle by remember { mutableStateOf(initialSummary?.subtitle.orEmpty()) }
-    var tagsCsv by remember { mutableStateOf(initialSummary?.tags?.joinToString(", ").orEmpty()) }
-    var body by remember { mutableStateOf(initialBody) }
-
     AlertDialog(
+        modifier = Modifier.forwardDialogInteractions(onUserInteraction),
         onDismissRequest = onDismiss,
-        title = { Text(if (initialSummary == null) "New Encrypted Note" else "Edit Note") },
+        title = { Text(if (draft.existingId == null) "New Encrypted Note" else "Edit Note") },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 OutlinedTextField(
-                    value = title,
-                    onValueChange = { title = it },
+                    value = draft.title,
+                    onValueChange = {
+                        onUserInteraction()
+                        onUpdateDraft(draft.copy(title = it))
+                    },
                     label = { Text("Title") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
-                    value = subtitle,
-                    onValueChange = { subtitle = it },
+                    value = draft.subtitle,
+                    onValueChange = {
+                        onUserInteraction()
+                        onUpdateDraft(draft.copy(subtitle = it))
+                    },
                     label = { Text("Subtitle / Source Context") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
-                    value = tagsCsv,
-                    onValueChange = { tagsCsv = it },
+                    value = draft.tagsCsv,
+                    onValueChange = {
+                        onUserInteraction()
+                        onUpdateDraft(draft.copy(tagsCsv = it))
+                    },
                     label = { Text("Tags (comma-separated)") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
-                    value = body,
-                    onValueChange = { body = it },
+                    value = draft.body,
+                    onValueChange = {
+                        onUserInteraction()
+                        onUpdateDraft(draft.copy(body = it))
+                    },
                     label = { Text("Markdown / Plaintext Body (In-RAM)") },
                     minLines = 6,
                     maxLines = 12,
@@ -668,7 +714,7 @@ private fun NoteEditorDialog(
             }
         },
         confirmButton = {
-            Button(onClick = { onSave(title, subtitle, tagsCsv, body) }) {
+            Button(onClick = onSave) {
                 Text("Encrypt & Save")
             }
         },
@@ -680,45 +726,49 @@ private fun NoteEditorDialog(
 
 @Composable
 private fun CredentialEditorDialog(
-    initialSummary: VaultItemSummary?,
-    initialCredential: CredentialPayload,
+    draft: CredentialEditorDraft,
+    onUserInteraction: () -> Unit,
+    onUpdateDraft: (CredentialEditorDraft) -> Unit,
     onDismiss: () -> Unit,
-    onSave: (title: String, tagsCsv: String, cred: CredentialPayload) -> Unit
+    onSave: () -> Unit
 ) {
-    var title by remember { mutableStateOf(initialSummary?.title.orEmpty()) }
-    var username by remember { mutableStateOf(initialCredential.username) }
-    var secret by remember { mutableStateOf(initialCredential.secret) }
-    var url by remember { mutableStateOf(initialCredential.url) }
-    var notes by remember { mutableStateOf(initialCredential.notes) }
-    var tagsCsv by remember { mutableStateOf(initialSummary?.tags?.joinToString(", ").orEmpty()) }
-
     AlertDialog(
+        modifier = Modifier.forwardDialogInteractions(onUserInteraction),
         onDismissRequest = onDismiss,
-        title = { Text(if (initialSummary == null) "New Secret / Credential" else "Edit Secret") },
+        title = { Text(if (draft.existingId == null) "New Secret / Credential" else "Edit Secret") },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 OutlinedTextField(
-                    value = title,
-                    onValueChange = { title = it },
+                    value = draft.title,
+                    onValueChange = {
+                        onUserInteraction()
+                        onUpdateDraft(draft.copy(title = it))
+                    },
                     label = { Text("Label / Service") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
-                    value = username,
-                    onValueChange = { username = it },
+                    value = draft.username,
+                    onValueChange = {
+                        onUserInteraction()
+                        onUpdateDraft(draft.copy(username = it))
+                    },
                     label = { Text("Username / Handle") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
-                    value = secret,
-                    onValueChange = { secret = it },
+                    value = draft.secret,
+                    onValueChange = {
+                        onUserInteraction()
+                        onUpdateDraft(draft.copy(secret = it))
+                    },
                     label = { Text("Password / Seed Phrase / Key") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(
@@ -728,16 +778,22 @@ private fun CredentialEditorDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
-                    value = url,
-                    onValueChange = { url = it },
+                    value = draft.url,
+                    onValueChange = {
+                        onUserInteraction()
+                        onUpdateDraft(draft.copy(url = it))
+                    },
                     label = { Text("Endpoint / Onion / Reference") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
-                    value = notes,
-                    onValueChange = { notes = it },
+                    value = draft.notes,
+                    onValueChange = {
+                        onUserInteraction()
+                        onUpdateDraft(draft.copy(notes = it))
+                    },
                     label = { Text("Notes") },
                     minLines = 2,
                     maxLines = 4,
@@ -745,8 +801,11 @@ private fun CredentialEditorDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
-                    value = tagsCsv,
-                    onValueChange = { tagsCsv = it },
+                    value = draft.tagsCsv,
+                    onValueChange = {
+                        onUserInteraction()
+                        onUpdateDraft(draft.copy(tagsCsv = it))
+                    },
                     label = { Text("Tags (comma-separated)") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
@@ -755,20 +814,7 @@ private fun CredentialEditorDialog(
             }
         },
         confirmButton = {
-            Button(
-                onClick = {
-                    onSave(
-                        title,
-                        tagsCsv,
-                        CredentialPayload(
-                            username = username,
-                            secret = secret,
-                            url = url,
-                            notes = notes
-                        )
-                    )
-                }
-            ) {
+            Button(onClick = onSave) {
                 Text("Encrypt & Save")
             }
         },
@@ -821,31 +867,18 @@ private fun SourceDeletePendingBanner(
 @Composable
 private fun NoteDetailSheet(
     detail: ActiveItemDetail.NoteDetail,
+    onUserInteraction: () -> Unit,
     onDismiss: () -> Unit,
     onMarkSourceResolved: () -> Unit,
-    onSave: (title: String, subtitle: String, tagsCsv: String, body: String) -> Unit,
+    onEdit: () -> Unit,
     onExportSingle: () -> Unit,
     onDelete: () -> Unit
 ) {
-    var editing by remember { mutableStateOf(false) }
-
-    if (editing) {
-        NoteEditorDialog(
-            initialSummary = detail.summary,
-            initialBody = detail.markdownBody,
-            onDismiss = { editing = false },
-            onSave = { t, sub, tags, b ->
-                editing = false
-                onSave(t, sub, tags, b)
-            }
-        )
-        return
-    }
-
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .forwardDialogInteractions(onUserInteraction)
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -880,7 +913,7 @@ private fun NoteDetailSheet(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Button(onClick = { editing = true }, modifier = Modifier.weight(1f)) {
+                Button(onClick = onEdit, modifier = Modifier.weight(1f)) {
                     Text("Edit")
                 }
                 OutlinedButton(onClick = onExportSingle, modifier = Modifier.weight(1f)) {
@@ -904,33 +937,21 @@ private fun NoteDetailSheet(
 @Composable
 private fun CredentialDetailSheet(
     detail: ActiveItemDetail.CredentialDetail,
+    onUserInteraction: () -> Unit,
     onDismiss: () -> Unit,
     onMarkSourceResolved: () -> Unit,
     onCopySensitive: (label: String, secret: String) -> Unit,
-    onSave: (title: String, tagsCsv: String, cred: CredentialPayload) -> Unit,
+    onEdit: () -> Unit,
     onExportSingle: () -> Unit,
     onDelete: () -> Unit
 ) {
     var revealSecret by remember { mutableStateOf(false) }
-    var editing by remember { mutableStateOf(false) }
-
-    if (editing) {
-        CredentialEditorDialog(
-            initialSummary = detail.summary,
-            initialCredential = detail.credential,
-            onDismiss = { editing = false },
-            onSave = { t, tags, cred ->
-                editing = false
-                onSave(t, tags, cred)
-            }
-        )
-        return
-    }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .forwardDialogInteractions(onUserInteraction)
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -1011,7 +1032,7 @@ private fun CredentialDetailSheet(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Button(onClick = { editing = true }, modifier = Modifier.weight(1f)) {
+                Button(onClick = onEdit, modifier = Modifier.weight(1f)) {
                     Text("Edit")
                 }
                 OutlinedButton(onClick = onExportSingle, modifier = Modifier.weight(1f)) {
@@ -1035,6 +1056,7 @@ private fun CredentialDetailSheet(
 @Composable
 private fun PhotoDetailSheet(
     detail: ActiveItemDetail.PhotoDetail,
+    onUserInteraction: () -> Unit,
     onDismiss: () -> Unit,
     onMarkSourceResolved: () -> Unit,
     onStreamExport: () -> Unit,
@@ -1046,6 +1068,7 @@ private fun PhotoDetailSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .forwardDialogInteractions(onUserInteraction)
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -1119,6 +1142,7 @@ private fun PhotoDetailSheet(
 @Composable
 private fun DocumentDetailSheet(
     detail: ActiveItemDetail.DocumentDetail,
+    onUserInteraction: () -> Unit,
     onDismiss: () -> Unit,
     onMarkSourceResolved: () -> Unit,
     onSelectPdfPage: (Int) -> Unit,
@@ -1131,6 +1155,7 @@ private fun DocumentDetailSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .forwardDialogInteractions(onUserInteraction)
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -1232,6 +1257,7 @@ private fun DocumentDetailSheet(
 @Composable
 private fun LargeFileDetailSheet(
     detail: ActiveItemDetail.LargeFileDetail,
+    onUserInteraction: () -> Unit,
     onDismiss: () -> Unit,
     onMarkSourceResolved: () -> Unit,
     onVerifyIntegrity: () -> Unit,
@@ -1244,6 +1270,7 @@ private fun LargeFileDetailSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .forwardDialogInteractions(onUserInteraction)
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -1368,6 +1395,8 @@ private fun PqDeadDropSheet(
     fingerprintHex: String?,
     ownPublicKeyB64: String?,
     singleItemId: String?,
+    busy: Boolean,
+    onUserInteraction: () -> Unit,
     onDismiss: () -> Unit,
     onCopyPublic: (label: String, text: String) -> Unit,
     onExport: (recipientPubKeyB64: String?, exportPassphrase: String?) -> Unit,
@@ -1381,6 +1410,7 @@ private fun PqDeadDropSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .forwardDialogInteractions(onUserInteraction)
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -1448,7 +1478,10 @@ private fun PqDeadDropSheet(
 
             OutlinedTextField(
                 value = recipientPubKey,
-                onValueChange = { recipientPubKey = it },
+                onValueChange = {
+                    onUserInteraction()
+                    recipientPubKey = it
+                },
                 label = { Text("Recipient ML-KEM-768+X25519 Public Key (Blank = Self)") },
                 maxLines = 3,
                 keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
@@ -1457,7 +1490,10 @@ private fun PqDeadDropSheet(
 
             OutlinedTextField(
                 value = exportPassphrase,
-                onValueChange = { exportPassphrase = it },
+                onValueChange = {
+                    onUserInteraction()
+                    exportPassphrase = it
+                },
                 label = { Text("Optional Export Passphrase (Argon2id)") },
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
@@ -1475,6 +1511,7 @@ private fun PqDeadDropSheet(
                     exportPassphrase = ""
                     onExport(pk, pw)
                 },
+                enabled = !busy,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text("Sign (ML-DSA-65) & Export .shvault")
@@ -1489,7 +1526,10 @@ private fun PqDeadDropSheet(
                 )
                 OutlinedTextField(
                     value = importPassphrase,
-                    onValueChange = { importPassphrase = it },
+                    onValueChange = {
+                        onUserInteraction()
+                        importPassphrase = it
+                    },
                     label = { Text("Export Passphrase (if passphrase-wrapped)") },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
@@ -1505,6 +1545,7 @@ private fun PqDeadDropSheet(
                         importPassphrase = ""
                         onImport(pw)
                     },
+                    enabled = !busy,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Verify ML-DSA-65 Signature & Import .shvault")

@@ -193,7 +193,7 @@ struct UnlockView: View {
 
                         Button {
                             showQuickDropSheet = false
-                            privacyShield.beginDocumentPickerFlow()
+                            privacyShield.beginSystemFilePickerGrace()
                             showQuickDropFileImporter = true
                         } label: {
                             Label("Quick-Drop File / PDF", systemImage: "doc.badge.plus")
@@ -250,9 +250,18 @@ struct UnlockView: View {
             isPresented: $showQuickDropFileImporter,
             allowedContentTypes: [.item]
         ) { result in
-            privacyShield.endDocumentPickerFlow()
-            if case .success(let url) = result {
+            privacyShield.endSystemFilePickerGrace()
+            switch result {
+            case .success(let url):
                 viewModel.submitQuickDropFileURL(url, asPhoto: false)
+            case .failure:
+                viewModel.handleDocumentPickerCancelled()
+            }
+        }
+        .onChange(of: showQuickDropFileImporter) { _, presented in
+            if !presented {
+                viewModel.handleDocumentPickerCancelled()
+                privacyShield.endSystemFilePickerGrace()
             }
         }
     }

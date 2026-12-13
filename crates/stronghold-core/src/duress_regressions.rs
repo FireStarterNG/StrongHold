@@ -1977,3 +1977,299 @@ fn stream_blake3_digest_source_delete_pending_and_revision_tag_guarded_delete()
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn post_duress_decoy_bitflip_fails_closed_preserving_blocks_and_crashed_first_duress_missing_index_recovers()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut rng = DeterministicCsprng::from_seed([0xD5; 32]);
+    let hw0 = [0x81; 32];
+    let hw1 = [0x82; 32];
+    let hw = [Some(hw0), Some(hw1)];
+
+    // -------------------------------------------------------------------------
+    // Part A: Post-duress Decoy catalog bitflip (`StoreError::Crypto`) and format
+    // corruption (`StoreError::CorruptFormat`) MUST fail closed in both Phase 1
+    // and Phase 2 without overwriting Decoy's index or shredding Decoy blocks.
+    // -------------------------------------------------------------------------
+    let tmp_post = neutral_temp_dir("post_duress_bitflip_fail_closed");
+    let store_post = tmp_post.join("store");
+    let mut eng = StrongHoldEngine::new();
+    eng.init_storage_with_hw_and_rng(tmp_post.clone(), hw, &mut rng)?;
+    eng.provision_vault_with_rng(
+        ProvisionRequest {
+            primary_passphrase: b"post-duress-bitflip-primary",
+            duress_passphrase: Some(b"445566"),
+            arm_biometric_duress_trap: false,
+            seed_sample_decoy_items: true,
+            hw_secrets: [hw0, hw1],
+            bio_duress_hw_secret: None,
+            kdf_params: Argon2Params::FAST_TEST_8MIB,
+        },
+        &mut rng,
+    )?;
+    eng.lock_and_zeroize();
+
+    // Transition into post-duress (`manifest.bin` now advertises Decoy's Quick-Drop key).
+    let (_, init_dir) = eng.unlock_with_passphrase_and_rng(b"445566", hw, &mut rng)?;
+    let HardwareDirective::RotateAliasToChaff {
+        op_id: Some(init_op),
+        ..
+    } = init_dir
+    else {
+        return Err("expected initial RotateAliasToChaff".into());
+    };
+    let _ = eng.confirm_duress_shred_with_rng(Some(&init_op), &mut rng)?;
+    let decoy_doc = eng.put_item(
+        None,
+        ItemKind::Document,
+        "PostDuressCriticalDoc.bin".to_owned(),
+        "lived-in decoy payload".to_owned(),
+        vec!["decoy-keep".to_owned()],
+        "application/octet-stream".to_owned(),
+        &vec![0x5Au8; 100_000],
+    )?;
+    let expected_count = eng.status()?.item_count;
+    eng.lock_and_zeroize();
+
+    let raw_hdr = fs::read(store_post.join("manifest.bin"))?;
+    let hdr = stronghold_store::ManifestHeader::from_bytes(&raw_hdr)?;
+    let decoy_unwrapped = hdr.try_unlock_with_passphrase(&hw, b"445566")?;
+    let decoy_idx_path = block_path(&store_post, &decoy_unwrapped.payload.index_block_id);
+    let intact_decoy_index = fs::read(&decoy_idx_path)?;
+    let pre_bitflip_blocks: Vec<([u8; 16], Vec<u8>)> =
+        stronghold_store::list_block_ids(&store_post)?
+            .into_iter()
+            .filter(|id| *id != decoy_unwrapped.payload.index_block_id)
+            .map(|id| {
+                let bytes = fs::read(block_path(&store_post, &id)).unwrap_or_default();
+                (id, bytes)
+            })
+            .collect();
+
+    // 1. Flip 1 bit in post-duress Decoy index `.blk` -> Phase 1 fails closed with `StoreError::Crypto`,
+    //    preserving ALL Decoy payload chunk blocks untouched on disk!
+    let mut bitflipped_index = intact_decoy_index.clone();
+    bitflipped_index[128] ^= 0x01;
+    fs::write(&decoy_idx_path, &bitflipped_index)?;
+    assert!(matches!(
+        eng.unlock_with_passphrase_and_rng(b"445566", hw, &mut rng),
+        Err(CoreError::Store(stronghold_store::StoreError::Crypto(_)))
+    ));
+    assert_eq!(fs::read(&decoy_idx_path)?, bitflipped_index);
+    for (blk_id, orig_bytes) in &pre_bitflip_blocks {
+        assert_eq!(&fs::read(block_path(&store_post, blk_id))?, orig_bytes);
+    }
+
+    // 2. Unaligned post-duress Decoy index (`CorruptFormat`) -> Phase 1 also fails closed!
+    let mut unaligned_index = intact_decoy_index.clone();
+    unaligned_index.extend_from_slice(&[0xABu8; 77]);
+    fs::write(&decoy_idx_path, &unaligned_index)?;
+    assert!(matches!(
+        eng.unlock_with_passphrase_and_rng(b"445566", hw, &mut rng),
+        Err(CoreError::Store(
+            stronghold_store::StoreError::CorruptFormat(_)
+        ))
+    ));
+
+    // 3. Restore intact Decoy index for Phase 1, then inject bitflip before Phase 2 -> fails closed!
+    fs::write(&decoy_idx_path, &intact_decoy_index)?;
+    let (_, p1_dir) = eng.unlock_with_passphrase_and_rng(b"445566", hw, &mut rng)?;
+    let HardwareDirective::RotateAliasToChaff {
+        op_id: Some(p2_op), ..
+    } = p1_dir
+    else {
+        return Err("expected post-duress Phase 1 RotateAliasToChaff".into());
+    };
+    fs::write(&decoy_idx_path, &bitflipped_index)?;
+    assert!(matches!(
+        eng.confirm_duress_shred_with_rng(Some(&p2_op), &mut rng),
+        Err(CoreError::Store(stronghold_store::StoreError::Crypto(_)))
+    ));
+    for (blk_id, orig_bytes) in &pre_bitflip_blocks {
+        assert_eq!(&fs::read(block_path(&store_post, blk_id))?, orig_bytes);
+    }
+
+    // Restore intact Decoy index -> Phase 2 succeeds and `PostDuressCriticalDoc.bin` decrypts intact!
+    fs::write(&decoy_idx_path, &intact_decoy_index)?;
+    let st_recovered = eng.confirm_duress_shred_with_rng(Some(&p2_op), &mut rng)?;
+    assert_eq!(st_recovered.item_count, expected_count);
+    let (_, doc_bytes) = eng.get_item_payload(&decoy_doc.id)?;
+    assert_eq!(doc_bytes.as_slice(), &vec![0x5Au8; 100_000]);
+    let _ = fs::remove_dir_all(&tmp_post);
+
+    // -------------------------------------------------------------------------
+    // Part B: Crashed FIRST duress (`!is_already_post_duress`) when Decoy's index
+    // `.blk` is missing (or bitflipped) pre-encrypts `repair_decoy_index_paged`
+    // in Phase 1 and materializes a valid post-duress Decoy catalog on cold boot!
+    // -------------------------------------------------------------------------
+    for corrupt_instead_of_unlink in [false, true] {
+        let tag = if corrupt_instead_of_unlink {
+            "crashed_first_duress_corrupt_idx"
+        } else {
+            "crashed_first_duress_missing_idx"
+        };
+        let tmp_crash = neutral_temp_dir(tag);
+        let store_crash = tmp_crash.join("store");
+        let decoy_idx_id: [u8; 16];
+        {
+            let mut eng_first = StrongHoldEngine::new();
+            eng_first.init_storage_with_hw_and_rng(tmp_crash.clone(), hw, &mut rng)?;
+            eng_first.provision_vault_with_rng(
+                ProvisionRequest {
+                    primary_passphrase: b"first-crash-primary-secret",
+                    duress_passphrase: Some(b"998877"),
+                    arm_biometric_duress_trap: false,
+                    seed_sample_decoy_items: true,
+                    hw_secrets: [hw0, hw1],
+                    bio_duress_hw_secret: None,
+                    kdf_params: Argon2Params::FAST_TEST_8MIB,
+                },
+                &mut rng,
+            )?;
+            let _ = eng_first.put_item(
+                None,
+                ItemKind::Note,
+                "PrimaryMustBeShredded".to_owned(),
+                String::new(),
+                vec![],
+                "text/plain".to_owned(),
+                b"shredded during cold-boot recovery",
+            )?;
+            eng_first.lock_and_zeroize();
+
+            let raw_m = fs::read(store_crash.join("manifest.bin"))?;
+            let m_hdr = stronghold_store::ManifestHeader::from_bytes(&raw_m)?;
+            let decoy_u = m_hdr.try_unlock_with_passphrase(&hw, b"998877")?;
+            decoy_idx_id = decoy_u.payload.index_block_id;
+            let idx_file = block_path(&store_crash, &decoy_idx_id);
+            if corrupt_instead_of_unlink {
+                let mut damaged = fs::read(&idx_file)?;
+                damaged[64] ^= 0xFF;
+                fs::write(&idx_file, &damaged)?;
+            } else {
+                fs::remove_file(&idx_file)?;
+            }
+
+            // Phase 1 duress succeeds despite missing/corrupt Decoy index, embedding `repair_decoy_index_paged`.
+            let (p1_st, _) = eng_first.unlock_with_passphrase_and_rng(b"998877", hw, &mut rng)?;
+            assert!(p1_st.duress_pending);
+            // Simulate abrupt crash before Phase 2 (`drop(eng_first)` without `confirm_duress_shred`).
+        }
+
+        // Cold boot without Decoy's passphrase -> detects marker and completes Phase 2 via `repair_decoy_index_paged`.
+        let mut cold_eng = StrongHoldEngine::new();
+        let (cold_st, cold_dir) =
+            cold_eng.init_storage_with_hw_and_rng(tmp_crash.clone(), hw, &mut rng)?;
+        assert!(cold_st.duress_pending && !cold_st.unlocked);
+        let HardwareDirective::RotateAliasToChaff {
+            op_id: Some(cold_op),
+            ..
+        } = cold_dir
+        else {
+            return Err("expected RotateAliasToChaff on cold-boot recovery".into());
+        };
+        let done_cold = cold_eng.confirm_duress_shred_with_rng(Some(&cold_op), &mut rng)?;
+        assert!(!done_cold.unlocked && !done_cold.duress_pending);
+        assert!(block_path(&store_crash, &decoy_idx_id).is_file());
+
+        // Primary is permanently destroyed!
+        assert!(matches!(
+            cold_eng.unlock_with_passphrase_and_rng(b"first-crash-primary-secret", hw, &mut rng),
+            Err(CoreError::Unauthorized)
+        ));
+
+        // Subsequent post-duress Decoy unlock (`is_already_post_duress == true`) loads the repaired
+        // `4096 B` empty catalog cleanly and accepts new items!
+        let (_, post_dir) = cold_eng.unlock_with_passphrase_and_rng(b"998877", hw, &mut rng)?;
+        let HardwareDirective::RotateAliasToChaff {
+            op_id: Some(post_op),
+            ..
+        } = post_dir
+        else {
+            return Err("expected post-recovery Decoy RotateAliasToChaff".into());
+        };
+        let post_open = cold_eng.confirm_duress_shred_with_rng(Some(&post_op), &mut rng)?;
+        assert!(post_open.unlocked && !post_open.duress_pending);
+        assert_eq!(post_open.item_count, 0);
+        let fresh_note = cold_eng.put_item(
+            None,
+            ItemKind::Note,
+            "PostRecoveryDecoyNote".to_owned(),
+            String::new(),
+            vec![],
+            "text/plain".to_owned(),
+            b"decoy catalog fully operational after cold-boot first-duress repair",
+        )?;
+        let (_, read_back) = cold_eng.get_item_payload(&fresh_note.id)?;
+        assert_eq!(
+            read_back.as_slice(),
+            b"decoy catalog fully operational after cold-boot first-duress repair"
+        );
+
+        // Also verify `< 4096 B` `.blk` remnant engages the cold-boot fail-closed fence (`B3.3`).
+        cold_eng.lock_and_zeroize();
+        let remnant_id = [0xEE; 16];
+        let remnant_path = block_path(&store_crash, &remnant_id);
+        fs::write(&remnant_path, [0x77u8; 512])?;
+        let mut fenced_eng = StrongHoldEngine::new();
+        let (fenced_st, _) =
+            fenced_eng.init_storage_with_hw_and_rng(tmp_crash.clone(), hw, &mut rng)?;
+        assert!(fenced_st.duress_pending);
+        fs::remove_file(&remnant_path)?;
+
+        let _ = fs::remove_dir_all(&tmp_crash);
+    }
+
+    // -------------------------------------------------------------------------
+    // Part C: Legacy `v2` marker (`4096 B` 1-page) is re-sealed to `v3` (`>= 8192 B`)
+    // on cold-boot detection (`B3.3`).
+    // -------------------------------------------------------------------------
+    let tmp_v2_reseal = neutral_temp_dir("v2_resealed_to_v3_on_cold_boot");
+    let store_v2_reseal = tmp_v2_reseal.join("store");
+    let v2_id: [u8; 16];
+    {
+        let mut eng_v2 = StrongHoldEngine::new();
+        eng_v2.init_storage_with_hw_and_rng(tmp_v2_reseal.clone(), hw, &mut rng)?;
+        eng_v2.provision_vault_with_rng(
+            ProvisionRequest {
+                primary_passphrase: b"v2-reseal-primary",
+                duress_passphrase: Some(b"554433"),
+                arm_biometric_duress_trap: false,
+                seed_sample_decoy_items: false,
+                hw_secrets: [hw0, hw1],
+                bio_duress_hw_secret: None,
+                kdf_params: Argon2Params::FAST_TEST_8MIB,
+            },
+            &mut rng,
+        )?;
+        eng_v2.lock_and_zeroize();
+        let _ = eng_v2.unlock_with_passphrase_and_rng(b"554433", hw, &mut rng)?;
+        let pending = eng_v2.pending_duress.as_ref().ok_or("missing pending")?;
+        v2_id = pending.marker_block_id;
+        let mk = pending.marker_key.unmask_or_err()?;
+        write_duress_marker_block_legacy_v2(
+            &store_v2_reseal,
+            &pending.vault_id,
+            &v2_id,
+            &mk,
+            &pending.record_for_recovery,
+            &mut rng,
+        )?;
+    }
+    assert_eq!(
+        fs::metadata(block_path(&store_v2_reseal, &v2_id))?.len(),
+        PAGE_BYTES as u64
+    );
+    let mut cold_reseal = StrongHoldEngine::new();
+    let (reseal_st, _) =
+        cold_reseal.init_storage_with_hw_and_rng(tmp_v2_reseal.clone(), hw, &mut rng)?;
+    assert!(reseal_st.duress_pending);
+    assert!(
+        fs::metadata(block_path(&store_v2_reseal, &v2_id))?.len() >= (2 * PAGE_BYTES) as u64,
+        "cold-boot recovery must re-seal legacy v2 1-page marker into v3 (>= 2 pages)"
+    );
+    let _ = fs::remove_dir_all(&tmp_v2_reseal);
+
+    Ok(())
+}

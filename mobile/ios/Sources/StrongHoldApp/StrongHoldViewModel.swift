@@ -296,6 +296,7 @@ public final class StrongHoldViewModel: ObservableObject {
     }
 
     private let enclave = SecureEnclaveCustody()
+    private weak var privacyShield: SplashBoardPrivacyShield? = nil
     private var uiEpoch: UInt64 = 0
     private var clipboardTask: Task<Void, Never>? = nil
     private var streamExportTask: Task<Void, Never>? = nil
@@ -306,6 +307,22 @@ public final class StrongHoldViewModel: ObservableObject {
 
     public init() {
         bootstrap()
+    }
+
+    public func attachPrivacyShield(_ shield: SplashBoardPrivacyShield) {
+        self.privacyShield = shield
+    }
+
+    public func beginSystemFilePickerGrace() {
+        privacyShield?.beginSystemFilePickerGrace()
+    }
+
+    public func endSystemFilePickerGrace() {
+        privacyShield?.endSystemFilePickerGrace()
+    }
+
+    public func handleDocumentPickerCancelled() {
+        endSystemFilePickerGrace()
     }
 
     private func bootstrap() {
@@ -630,6 +647,7 @@ public final class StrongHoldViewModel: ObservableObject {
     }
 
     public func submitQuickDropFileURL(_ url: URL, asPhoto: Bool) {
+        let startEpoch = self.uiEpoch
         let kind: IosVaultItemKind = asPhoto ? .photo : .document
         let mime = asPhoto ? "image/jpeg" : Self.mimeForURL(url)
         let subtitle = asPhoto ? "EXIF-Stripped PQ Quick-Drop" : "PQ Quick-Drop File"
@@ -648,8 +666,10 @@ public final class StrongHoldViewModel: ObservableObject {
                 subtitle: subtitle,
                 tags: ["quick-drop"],
                 mimeType: mime,
-                lockedQuickDrop: true
+                lockedQuickDrop: true,
+                startEpoch: startEpoch
             )
+            guard startEpoch == self.uiEpoch else { return }
             self.busy = false
             self.transferLabel = nil
             self.transferProgress = nil
@@ -689,6 +709,7 @@ public final class StrongHoldViewModel: ObservableObject {
         mimeType: String,
         payloadB64: String
     ) {
+        let startEpoch = self.uiEpoch
         busy = true
         errorMessage = nil
         Task {
@@ -703,6 +724,7 @@ public final class StrongHoldViewModel: ObservableObject {
                     "payload_b64": payloadB64
                 ])
             }.value
+            guard startEpoch == self.uiEpoch else { return }
             self.busy = false
             if res.ok {
                 if let st = res.status { self.status = st }
@@ -769,6 +791,7 @@ public final class StrongHoldViewModel: ObservableObject {
     }
 
     public func importDocumentURL(_ url: URL) {
+        let startEpoch = self.uiEpoch
         let mime = Self.mimeForURL(url)
         let q = searchQuery
         let cat = selectedCategory
@@ -787,8 +810,10 @@ public final class StrongHoldViewModel: ObservableObject {
                 subtitle: mime,
                 tags: [],
                 mimeType: mime,
-                lockedQuickDrop: false
+                lockedQuickDrop: false,
+                startEpoch: startEpoch
             )
+            guard startEpoch == self.uiEpoch else { return }
             var listRes: FfiResponse? = nil
             if streamRes.ok {
                 listRes = await Task.detached(priority: .userInitiated) {
@@ -798,6 +823,7 @@ public final class StrongHoldViewModel: ObservableObject {
                 }.value
             }
 
+            guard startEpoch == self.uiEpoch else { return }
             self.busy = false
             self.transferLabel = nil
             self.transferProgress = nil
@@ -821,6 +847,7 @@ public final class StrongHoldViewModel: ObservableObject {
         mimeType: String,
         data: Data
     ) {
+        let startEpoch = self.uiEpoch
         let b64 = data.base64EncodedString()
 
         busy = true
@@ -849,6 +876,7 @@ public final class StrongHoldViewModel: ObservableObject {
                 return (p, l)
             }.value
 
+            guard startEpoch == self.uiEpoch else { return }
             self.busy = false
             if putRes.ok {
                 self.activeDetail = nil
@@ -1028,11 +1056,7 @@ public final class StrongHoldViewModel: ObservableObject {
                         userInfo: [NSLocalizedDescriptionKey: "Unable to prepare protected export staging directory."]
                     ))
                 }
-                let ext = URL(fileURLWithPath: Self.sanitizeExportFileName(summary.title))
-                    .pathExtension
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
-                let fileName = ext.isEmpty ? "stronghold-export.bin" : "stronghold-export.\(ext.lowercased())"
+                let fileName = Self.neutralExportFileName(mimeType: summary.mime_type)
                 let destURL = opStagingDir.appendingPathComponent(fileName, isDirectory: false)
 
                 let created = FileManager.default.createFile(
@@ -1196,6 +1220,7 @@ public final class StrongHoldViewModel: ObservableObject {
     }
 
     public func finishStreamExportPicker(completed: Bool) {
+        endSystemFilePickerGrace()
         let summaryInfo = pendingStreamExportSummary
         let finishedOpDir = pendingStreamExportOpDir
         let finishedURL = pendingStreamExportURL
@@ -1209,8 +1234,8 @@ public final class StrongHoldViewModel: ObservableObject {
             Self.shredAndRemoveFile(url)
         }
 
-        if completed, let (title, bytes) = summaryInfo {
-            transientMessage = "Stream-exported \(title) (\(Self.formatTransferBytes(bytes))) with <= 4 MiB RAM."
+        if completed, let (_, bytes) = summaryInfo {
+            transientMessage = "Exported copy (\(Self.formatTransferBytes(bytes)))."
         }
     }
 
@@ -1220,6 +1245,7 @@ public final class StrongHoldViewModel: ObservableObject {
     }
 
     public func deleteItem(id: String) {
+        let startEpoch = self.uiEpoch
         busy = true
         let q = searchQuery
         let cat = selectedCategory
@@ -1232,6 +1258,7 @@ public final class StrongHoldViewModel: ObservableObject {
                 return (d, l)
             }.value
 
+            guard startEpoch == self.uiEpoch else { return }
             self.busy = false
             if delRes.ok {
                 self.activeDetail = nil
@@ -1248,6 +1275,7 @@ public final class StrongHoldViewModel: ObservableObject {
     /// Handoff leaks) and hardware-enforced `.expirationDate` of 20 seconds + automatic active wipe.
     public func copySensitiveSecret(_ secret: String) {
         guard !secret.isEmpty else { return }
+        let startEpoch = self.uiEpoch
         let expiry = Date().addingTimeInterval(20.0)
         UIPasteboard.general.setItems(
             [[UTType.utf8PlainText.identifier: secret]],
@@ -1261,11 +1289,11 @@ public final class StrongHoldViewModel: ObservableObject {
         clipboardTask?.cancel()
         clipboardTask = Task {
             for remaining in stride(from: 20, through: 1, by: -1) {
-                if Task.isCancelled { return }
+                if Task.isCancelled || startEpoch != self.uiEpoch { return }
                 self.clipboardCountdownSec = remaining
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
-            if !Task.isCancelled {
+            if !Task.isCancelled && startEpoch == self.uiEpoch {
                 self.scrubClipboardImmediate()
                 self.transientMessage = "Clipboard automatically scrubbed."
             }
@@ -1287,13 +1315,16 @@ public final class StrongHoldViewModel: ObservableObject {
         if let sid = singleItemId, !sid.isEmpty,
            let target = items.first(where: { $0.id == sid }),
            target.size_bytes > Self.maxPhotoExifBytes {
+            endSystemFilePickerGrace()
             errorMessage = "Items over 64 MiB cannot be bundled into an in-RAM .shvault archive — tap \"Stream-Export File\" instead."
             return
         } else if (singleItemId == nil || singleItemId?.isEmpty == true),
                   items.contains(where: { $0.size_bytes > Self.maxPhotoExifBytes }) {
+            endSystemFilePickerGrace()
             errorMessage = "Vault contains > 64 MiB files; export large files via \"Stream-Export File\" and smaller items individually via .shvault."
             return
         }
+        let startEpoch = self.uiEpoch
         busy = true
         errorMessage = nil
         Task {
@@ -1305,17 +1336,24 @@ public final class StrongHoldViewModel: ObservableObject {
                 return StrongHoldFfiClient.dispatch(req)
             }.value
 
+            guard startEpoch == self.uiEpoch else {
+                self.endSystemFilePickerGrace()
+                return
+            }
             self.busy = false
             if res.ok, let b64 = res.archive_b64, let archiveData = Data(base64Encoded: b64) {
                 self.exportDocument = ShVaultArchiveDocument(archiveData: archiveData)
+                self.beginSystemFilePickerGrace()
                 self.isShowingFileExporter = true
             } else {
+                self.endSystemFilePickerGrace()
                 self.errorMessage = res.error ?? "PQ .shvault export failed."
             }
         }
     }
 
     public func importShvaultURL(_ url: URL, exportPassphrase: String?) {
+        let startEpoch = self.uiEpoch
         guard var archiveData = Self.readSecurityScopedURLIntoRam(url) else {
             errorMessage = "Unable to read .shvault archive."
             return
@@ -1344,6 +1382,7 @@ public final class StrongHoldViewModel: ObservableObject {
                 return (imp, l)
             }.value
 
+            guard startEpoch == self.uiEpoch else { return }
             self.busy = false
             if impRes.ok {
                 let count = impRes.imported_count ?? 0
@@ -1377,7 +1416,8 @@ public final class StrongHoldViewModel: ObservableObject {
         subtitle: String,
         tags: [String],
         mimeType: String,
-        lockedQuickDrop: Bool
+        lockedQuickDrop: Bool,
+        startEpoch: UInt64
     ) async -> FfiResponse {
         let bufferCap = Self.streamBufferSize
         let maxPhotoBytes = Self.maxPhotoExifBytes
@@ -1390,8 +1430,9 @@ public final class StrongHoldViewModel: ObservableObject {
                 if accessed { url.stopAccessingSecurityScopedResource() }
             }
 
-            let declaredBytes: UInt64 = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize)
-                .flatMap { $0 >= 0 ? UInt64($0) : nil } ?? 0
+            let preReadBytes: UInt64? = Self.queryUncachedFileSize(url)
+            let preModDate: Date? = Self.queryUncachedModificationDate(url)
+            let declaredBytes: UInt64 = preReadBytes ?? 0
 
             if kind == .photo && declaredBytes > maxPhotoBytes {
                 return FfiResponse.failure(photoCapMsg)
@@ -1477,10 +1518,30 @@ public final class StrongHoldViewModel: ObservableObject {
 
                 if let strongSelf = self {
                     await MainActor.run {
+                        guard startEpoch == strongSelf.uiEpoch else { return }
                         strongSelf.transferProgress = progress
                         strongSelf.transferLabel = label
                     }
                 }
+            }
+
+            let postReadBytes: UInt64? = Self.queryUncachedFileSize(url)
+            let postModDate: Date? = Self.queryUncachedModificationDate(url)
+            if let pre = preReadBytes, streamedBytes != pre {
+                _ = StrongHoldFfiClient.dispatch(["cmd": "stream_abort", "stream_id": streamId])
+                return FfiResponse.failure("Source file size changed or truncated during import.")
+            }
+            if let post = postReadBytes, streamedBytes != post {
+                _ = StrongHoldFfiClient.dispatch(["cmd": "stream_abort", "stream_id": streamId])
+                return FfiResponse.failure("Source file size changed or truncated during import.")
+            }
+            if let pre = preReadBytes, let post = postReadBytes, pre != post {
+                _ = StrongHoldFfiClient.dispatch(["cmd": "stream_abort", "stream_id": streamId])
+                return FfiResponse.failure("Source file size changed during import.")
+            }
+            if let preMod = preModDate, let postMod = postModDate, preMod != postMod {
+                _ = StrongHoldFfiClient.dispatch(["cmd": "stream_abort", "stream_id": streamId])
+                return FfiResponse.failure("Source file was modified during import.")
             }
 
             return StrongHoldFfiClient.dispatch([
@@ -1490,14 +1551,63 @@ public final class StrongHoldViewModel: ObservableObject {
         }.value
     }
 
-    nonisolated private static func sanitizeExportFileName(_ rawTitle: String) -> String {
-        let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleaned = trimmed
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "\\", with: "_")
-            .replacingOccurrences(of: ":", with: "_")
-        let nonHidden = cleaned.drop(while: { $0 == "." })
-        return nonHidden.isEmpty ? "stronghold-export.bin" : String(nonHidden)
+    nonisolated private static func queryUncachedFileSize(_ url: URL) -> UInt64? {
+        var freshURL = url
+        freshURL.removeAllCachedResourceValues()
+        if let sz = (try? freshURL.resourceValues(forKeys: [.fileSizeKey]).fileSize), sz >= 0 {
+            return UInt64(sz)
+        }
+        if let num = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? NSNumber,
+           num.int64Value >= 0 {
+            return num.uint64Value
+        }
+        return nil
+    }
+
+    nonisolated private static func queryUncachedModificationDate(_ url: URL) -> Date? {
+        var freshURL = url
+        freshURL.removeAllCachedResourceValues()
+        if let dt = try? freshURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate {
+            return dt
+        }
+        return (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date
+    }
+
+    nonisolated private static func extensionFromMimeType(_ mimeType: String?) -> String? {
+        guard let raw = mimeType else { return nil }
+        let clean = raw
+            .split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
+            .first
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
+        switch clean {
+        case "application/pdf": return "pdf"
+        case "text/markdown", "text/x-markdown": return "md"
+        case "text/plain": return "txt"
+        case "text/csv": return "csv"
+        case "application/json": return "json"
+        case "image/jpeg", "image/jpg": return "jpg"
+        case "image/png": return "png"
+        case "image/webp": return "webp"
+        case "image/gif": return "gif"
+        case "image/heic": return "heic"
+        case "video/mp4": return "mp4"
+        case "video/quicktime": return "mov"
+        case "video/x-matroska": return "mkv"
+        case "video/webm": return "webm"
+        case "audio/mpeg": return "mp3"
+        case "audio/mp4", "audio/x-m4a": return "m4a"
+        case "audio/wav", "audio/x-wav": return "wav"
+        case "audio/ogg": return "ogg"
+        case "application/zip": return "zip"
+        case "application/gzip": return "gz"
+        case "application/x-tar": return "tar"
+        default: return nil
+        }
+    }
+
+    nonisolated public static func neutralExportFileName(mimeType: String?) -> String {
+        let ext = extensionFromMimeType(mimeType) ?? "bin"
+        return "stronghold-export.\(ext)"
     }
 
     nonisolated private static func exportOperationStagingDirectory(
@@ -1675,12 +1785,22 @@ public final class StrongHoldViewModel: ObservableObject {
         defer {
             if accessed { url.stopAccessingSecurityScopedResource() }
         }
-        let maxArchiveBytes = 64 * 1024 * 1024
-        if let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize),
-           fileSize > maxArchiveBytes {
+        let maxArchiveBytes: UInt64 = 64 * 1024 * 1024
+        let preSize = queryUncachedFileSize(url)
+        if let fileSize = preSize, fileSize > maxArchiveBytes {
             return nil
         }
-        guard let data = try? Data(contentsOf: url), data.count <= maxArchiveBytes else {
+        guard let data = try? Data(contentsOf: url), UInt64(data.count) <= maxArchiveBytes else {
+            return nil
+        }
+        let postSize = queryUncachedFileSize(url)
+        if let pre = preSize, UInt64(data.count) != pre {
+            return nil
+        }
+        if let post = postSize, UInt64(data.count) != post {
+            return nil
+        }
+        if let pre = preSize, let post = postSize, pre != post {
             return nil
         }
         return data

@@ -101,13 +101,16 @@ pub fn block_path(store_dir: &Path, block_id: &[u8; 16]) -> PathBuf {
 }
 
 /// Atomically writes `bytes` via a sibling `<name>.tmp.<random_hex>` file in the same directory,
-/// calling `sync_all()` on the temporary file, atomically renaming into `path`, and performing a
-/// best-effort `sync_all()` on the parent directory handle once `path` is published.
+/// calling `sync_all()` on the temporary file, atomically renaming into `path`, and syncing the
+/// parent directory handle once `path` is published.
+///
+/// Returns `Ok(true)` if post-rename parent-directory `sync_all()` succeeded and `Ok(false)` if
+/// opening or syncing the parent directory failed after `fs::rename` committed `path`.
 ///
 /// # Errors
 /// Returns [`StoreError::Io`] or [`StoreError::Crypto`] if writing, syncing the temp file, or
 /// renaming fails (never returning an error after `fs::rename` has published `path`).
-pub fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+pub fn write_synced_durable(path: &Path, bytes: &[u8]) -> Result<bool, StoreError> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -151,8 +154,17 @@ pub fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
         return Err(StoreError::Io);
     }
 
-    let _ = sync_parent_dir(parent);
-    Ok(())
+    Ok(sync_parent_dir(parent).is_ok())
+}
+
+/// Atomically writes `bytes` via [`write_synced_durable`], discarding the post-rename directory
+/// durability boolean for callers that only require file-level atomic replacement.
+///
+/// # Errors
+/// Returns [`StoreError::Io`] or [`StoreError::Crypto`] if writing, syncing the temp file, or
+/// renaming fails (never returning an error after `fs::rename` has published `path`).
+pub fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    write_synced_durable(path, bytes).map(|_| ())
 }
 
 #[cfg(unix)]

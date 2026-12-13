@@ -10,8 +10,9 @@
 # - Full mode fails closed on missing Lean/Android-unit/APK/iOS-lib checks unless explicitly listed
 #   in `VERIFY_ALLOW_NOT_RUN` (comma-separated: `lean,android-unit,apk,ios-lib`), writes
 #   `VERIFY_STATUS.md` from real exit codes, and stamps `.git/.verified-tree` only when
-#   `pre_full_key == post_full_key`, `VERIFY_ALLOW_NOT_RUN` is empty, and
-#   `CLEAN_ROOM_ALLOW_NO_DENYLIST != 1`.
+#   `pre_full_key == post_full_key`, `VERIFY_ALLOW_NOT_RUN` is empty,
+#   `CLEAN_ROOM_ALLOW_NO_DENYLIST != 1`, `CLEAN_ROOM_DENYLIST` is empty, and
+#   `CHECK_RELEASE_CERT == 1`.
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
@@ -49,6 +50,29 @@ check_version_parity() {
     return 1
   fi
   echo "version parity OK ($workspace_version / build $gradle_code)"
+}
+
+check_ios_dist() {
+  python3 -I -B scripts/audit-native.py \
+    dist/ios/libstronghold_ffi.a \
+    dist/ios/iphoneos/libstronghold_ffi.a \
+    dist/ios/iphonesimulator/libstronghold_ffi.a || return 1
+  (
+    set -euo pipefail
+    cd dist/ios
+    local expected_entries actual_entries
+    expected_entries="$(printf '%s\n' iphoneos/libstronghold_ffi.a iphonesimulator/libstronghold_ffi.a libstronghold_ffi.a stronghold_ffi.h)"
+    actual_entries="$(awk 'NF>=2 {sub(/^\*/, "", $2); print $2}' SHA256SUMS | sort)"
+    if [[ "$actual_entries" != "$expected_entries" ]]; then
+      echo "dist/ios/SHA256SUMS entry set mismatch!" >&2
+      exit 1
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+      sha256sum -c SHA256SUMS
+    else
+      shasum -a 256 -c SHA256SUMS
+    fi
+  )
 }
 
 # Prints "<full_key> <fast_code_key>" on stdout using a throwaway GIT_OBJECT_DIRECTORY.
@@ -153,31 +177,36 @@ if [[ "$fast_mode" -eq 0 ]]; then
     gated_skip lean "lean4 build + Audit.lean (collectAxioms)" "lake toolchain not installed on host"
   fi
 
-  if [[ -x mobile/android/gradlew && -n "${ANDROID_HOME:-}" ]] && { [[ -n "${JAVA_HOME:-}" ]] || command -v java >/dev/null 2>&1; }; then
+  if [[ ",${VERIFY_ALLOW_NOT_RUN:-}," == *",android-unit,"* ]]; then
+    skip_check "android jvm unit tests (testDebugUnitTest)" "skipped via VERIFY_ALLOW_NOT_RUN=android-unit"
+  elif [[ -x mobile/android/gradlew && -n "${ANDROID_HOME:-}" ]] && { [[ -n "${JAVA_HOME:-}" ]] || command -v java >/dev/null 2>&1; }; then
     run_check "android jvm unit tests (testDebugUnitTest)" bash -c 'cd mobile/android && ./gradlew testDebugUnitTest --no-daemon'
   else
     gated_skip android-unit "android jvm unit tests (testDebugUnitTest)" "ANDROID_HOME or JDK not present"
   fi
 
   if [[ -f "$expected_apk" && -n "${ANDROID_HOME:-}" ]]; then
-    run_check "android apk audit (16 KiB ELF, zipalign, perms, cert)" scripts/check-apk.sh "$expected_apk"
+    run_check "android apk audit (16 KiB ELF, zipalign, perms, cert, entry comparison)" \
+      env UNSIGNED_REFERENCE_APK="${UNSIGNED_REFERENCE_APK:-mobile/android/app/build/outputs/apk/release/app-release-unsigned.apk}" \
+      scripts/check-apk.sh "$expected_apk"
   else
-    gated_skip apk "android apk audit (16 KiB ELF, zipalign, perms, cert)" "$expected_apk or ANDROID_HOME not present"
+    gated_skip apk "android apk audit (16 KiB ELF, zipalign, perms, cert, entry comparison)" "$expected_apk or ANDROID_HOME not present"
   fi
 
-  shopt -s nullglob
-  ios_archives=(dist/ios/*.a dist/ios/*/*.a)
-  shopt -u nullglob
-  if [[ ${#ios_archives[@]} -gt 0 ]]; then
-    run_check "ios staticlib host-path audit" python3 -I -B scripts/audit-native.py "${ios_archives[@]}"
+  if [[ -f dist/ios/libstronghold_ffi.a \
+     && -f dist/ios/iphoneos/libstronghold_ffi.a \
+     && -f dist/ios/iphonesimulator/libstronghold_ffi.a \
+     && -f dist/ios/stronghold_ffi.h \
+     && -f dist/ios/SHA256SUMS ]]; then
+    run_check "ios staticlib host-path & SHA256SUMS audit" check_ios_dist
   else
-    gated_skip ios-lib "ios staticlib host-path audit" "dist/ios/*.a not present"
+    gated_skip ios-lib "ios staticlib host-path & SHA256SUMS audit" "complete 4-file dist/ios/ bundle + SHA256SUMS not present"
   fi
 
   if [[ "$(uname -s)" == "Darwin" ]] && command -v xcodegen >/dev/null 2>&1 && command -v xcodebuild >/dev/null 2>&1; then
-    run_check "macos xcode .ipa compilation" bash -c 'cd mobile/ios && xcodegen generate && xcodebuild -project StrongHold.xcodeproj -scheme StrongHold -configuration Release -sdk iphonesimulator -arch arm64 CODE_SIGNING_ALLOWED=NO build'
+    run_check "macOS Xcode arm64 simulator build" bash -c 'cd mobile/ios && xcodegen generate && xcodebuild -project StrongHold.xcodeproj -scheme StrongHold -configuration Release -sdk iphonesimulator -arch arm64 CODE_SIGNING_ALLOWED=NO build'
   else
-    skip_check "macos xcode .ipa compilation" "requires macOS + Xcode toolchain (not present on Linux host)"
+    skip_check "macOS Xcode arm64 simulator build" "requires macOS + Xcode toolchain (not present on Linux host)"
   fi
 
   skip_check "physical device execution & forensic extraction" "requires physical Android/iOS hardware rig"
@@ -202,7 +231,11 @@ if [[ "$overall_status" -eq 0 ]]; then
   read -r post_full_key post_code_key < <(compute_verification_keys || true)
   if [[ -n "$post_full_key" && "$post_full_key" == "$pre_full_key" && -n "$post_code_key" && "$post_code_key" == "$pre_code_key" && -d .git ]]; then
     printf '%s\n' "$post_code_key" > "$fast_stamp_file"
-    if [[ "$fast_mode" -eq 0 && -z "${VERIFY_ALLOW_NOT_RUN:-}" && "${CLEAN_ROOM_ALLOW_NO_DENYLIST:-0}" != "1" ]]; then
+    if [[ "$fast_mode" -eq 0 \
+       && -z "${VERIFY_ALLOW_NOT_RUN:-}" \
+       && "${CLEAN_ROOM_ALLOW_NO_DENYLIST:-0}" != "1" \
+       && -z "${CLEAN_ROOM_DENYLIST:-}" \
+       && "${CHECK_RELEASE_CERT:-1}" == "1" ]]; then
       printf '%s\n' "$post_full_key" > "$stamp_file"
     elif [[ "$fast_mode" -eq 0 ]] || [[ -f "$stamp_file" && "$(cat "$stamp_file" 2>/dev/null || true)" != "$post_full_key" ]]; then
       rm -f "$stamp_file" 2>/dev/null || true

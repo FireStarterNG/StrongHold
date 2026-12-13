@@ -38,12 +38,20 @@ class CounterForensicLifecycle(
     private var initialUsbBroadcastIgnored = false
     private var baselineAdbEnabled: Int = readAdbEnabled()
     private var documentPickerGraceUntilElapsed: Long = 0L
+    private var activityStopped: Boolean = false
     private var transferActive: Boolean = false
     private val _usbDataConnected = MutableStateFlow(false)
     val usbDataConnected: StateFlow<Boolean> = _usbDataConnected.asStateFlow()
 
     private val inactivityRunnable = Runnable {
         triggerImmediateZeroize("inactivity_120s")
+    }
+
+    private val pickerGraceExpiryRunnable = Runnable {
+        documentPickerGraceUntilElapsed = 0L
+        if (activityStopped) {
+            triggerImmediateZeroize("picker_grace_expired_60s")
+        }
     }
 
     private val eventReceiver = object : BroadcastReceiver() {
@@ -130,11 +138,17 @@ class CounterForensicLifecycle(
             )
         }
         registered = true
+        activityStopped = false
         recordUserInteraction()
     }
 
-    fun stop() {
+    fun clearAllCallbacks() {
         mainHandler.removeCallbacks(inactivityRunnable)
+        mainHandler.removeCallbacks(pickerGraceExpiryRunnable)
+    }
+
+    fun stop() {
+        clearAllCallbacks()
         if (!registered) return
         runCatching { context.unregisterReceiver(eventReceiver) }
         runCatching { context.contentResolver.unregisterContentObserver(adbObserver) }
@@ -142,15 +156,20 @@ class CounterForensicLifecycle(
     }
 
     /**
-     * Grants a bounded window while Android's system SAF Document Picker is open for file import/export.
+     * Grants a timer-bounded `60 s` window while Android's system SAF Document Picker is open for
+     * file import/export. If the app is still stopped when the `60 s` grace elapses, the expiry
+     * runnable immediately locks and zeroizes the vault.
      * Note: Screen-off, USB attach, and ADB toggles STILL wipe unconditionally even during picker flow.
      */
     fun beginSystemDocumentPickerFlow() {
+        mainHandler.removeCallbacks(pickerGraceExpiryRunnable)
         documentPickerGraceUntilElapsed = SystemClock.elapsedRealtime() + DOCUMENT_PICKER_GRACE_MS
+        mainHandler.postDelayed(pickerGraceExpiryRunnable, DOCUMENT_PICKER_GRACE_MS)
     }
 
     fun endSystemDocumentPickerFlow() {
         documentPickerGraceUntilElapsed = 0L
+        mainHandler.removeCallbacks(pickerGraceExpiryRunnable)
         recordUserInteraction()
     }
 
@@ -169,8 +188,13 @@ class CounterForensicLifecycle(
         }
     }
 
+    fun onActivityStarted() {
+        activityStopped = false
+    }
+
     fun onActivityStopped(isChangingConfigurations: Boolean) {
         if (isChangingConfigurations) return
+        activityStopped = true
         val now = SystemClock.elapsedRealtime()
         if (now < documentPickerGraceUntilElapsed) {
             return
@@ -188,9 +212,11 @@ class CounterForensicLifecycle(
     fun triggerImmediateZeroize(reason: String) {
         documentPickerGraceUntilElapsed = 0L
         transferActive = false
-        mainHandler.removeCallbacks(inactivityRunnable)
-        StrongHoldBridge.zeroizeNow()
+        clearAllCallbacks()
+        // Invoke `onZeroized` FIRST so `StrongHoldViewModel` increments `uiEpoch` BEFORE
+        // `StrongHoldBridge.zeroizeNow()` runs, then run an idempotent `zeroizeNow()` guard.
         onZeroized(reason)
+        StrongHoldBridge.zeroizeNow()
     }
 
     private fun readAdbEnabled(): Int =

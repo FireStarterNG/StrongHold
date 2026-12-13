@@ -237,10 +237,15 @@ struct CommandResponse {
     stream_blake3_hex: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     bytes_written: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    catalog_durable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cleanup_incomplete: Option<bool>,
 }
 
 impl CommandResponse {
-    fn ok_status(status: VaultStatus) -> Self {
+    fn ok_status(mut status: VaultStatus) -> Self {
+        status.key_arena_mlocked = crate::key_arena::is_mlocked();
         let duress_pending = status.duress_pending;
         Self {
             ok: true,
@@ -259,6 +264,8 @@ impl CommandResponse {
             blake3_hex: None,
             stream_blake3_hex: None,
             bytes_written: None,
+            catalog_durable: None,
+            cleanup_incomplete: None,
         }
     }
 
@@ -280,6 +287,8 @@ impl CommandResponse {
             blake3_hex: None,
             stream_blake3_hex: None,
             bytes_written: None,
+            catalog_durable: None,
+            cleanup_incomplete: None,
         }
     }
 }
@@ -972,14 +981,23 @@ fn execute_command(
             mut payload_b64,
             source_delete_pending,
         } => {
-            let decoded = Zeroizing::new(b64_decode(&payload_b64)?);
+            let start_epoch = expected_epoch.unwrap_or_else(current_wipe_epoch);
+            if current_wipe_epoch() != start_epoch {
+                payload_b64.zeroize();
+                return Ok(CommandResponse::err("vault_locked_mid_operation"));
+            }
+            let decoded_res = b64_decode(&payload_b64);
             payload_b64.zeroize();
+            let decoded = Zeroizing::new(decoded_res?);
+            if current_wipe_epoch() != start_epoch {
+                return Ok(CommandResponse::err("vault_locked_mid_operation"));
+            }
             let mime = if mime_type.is_empty() {
                 default_mime_for(kind).to_owned()
             } else {
                 mime_type
             };
-            let item = engine.put_item_with_options(
+            let res = engine.put_item_with_options_durable(
                 id.as_deref(),
                 kind,
                 title,
@@ -988,9 +1006,14 @@ fn execute_command(
                 mime,
                 &decoded,
                 source_delete_pending,
-            )?;
+            );
+            if current_wipe_epoch() != start_epoch {
+                return Ok(CommandResponse::err("vault_locked_mid_operation"));
+            }
+            let (item, catalog_durable) = res?;
             let mut resp = CommandResponse::ok_status(engine.status()?);
             resp.item = Some(item);
+            resp.catalog_durable = Some(catalog_durable);
             Ok(resp)
         }
         CommandRequest::GetItem { id } => {
@@ -1000,19 +1023,48 @@ fn execute_command(
             resp.payload_b64 = Some(b64_encode(&bytes));
             Ok(resp)
         }
-        CommandRequest::DeleteItem { id } => {
-            engine.delete_item(&id)?;
-            Ok(CommandResponse::ok_status(engine.status()?))
+        CommandRequest::DeleteItem { mut id } => {
+            let start_epoch = expected_epoch.unwrap_or_else(current_wipe_epoch);
+            if current_wipe_epoch() != start_epoch {
+                id.zeroize();
+                return Ok(CommandResponse::err("vault_locked_mid_operation"));
+            }
+            let res = engine.delete_item(&id);
+            id.zeroize();
+            if current_wipe_epoch() != start_epoch {
+                return Ok(CommandResponse::err("vault_locked_mid_operation"));
+            }
+            let chunks_shredded_cleanly = res?;
+            let mut resp = CommandResponse::ok_status(engine.status()?);
+            if !chunks_shredded_cleanly {
+                resp.cleanup_incomplete = Some(true);
+            }
+            Ok(resp)
         }
         CommandRequest::DeleteItemIfUnchanged {
             mut id,
             mut expected_revision_tag,
         } => {
+            let start_epoch = expected_epoch.unwrap_or_else(current_wipe_epoch);
+            if current_wipe_epoch() != start_epoch {
+                id.zeroize();
+                expected_revision_tag.zeroize();
+                return Ok(CommandResponse::err("vault_locked_mid_operation"));
+            }
             let res = engine.delete_item_if_unchanged(&id, &expected_revision_tag);
             id.zeroize();
             expected_revision_tag.zeroize();
+            if current_wipe_epoch() != start_epoch {
+                return Ok(CommandResponse::err("vault_locked_mid_operation"));
+            }
             match res {
-                Ok(()) => Ok(CommandResponse::ok_status(engine.status()?)),
+                Ok(chunks_shredded_cleanly) => {
+                    let mut resp = CommandResponse::ok_status(engine.status()?);
+                    if !chunks_shredded_cleanly {
+                        resp.cleanup_incomplete = Some(true);
+                    }
+                    Ok(resp)
+                }
                 Err(CoreError::InvalidInput(
                     code @ ("item_revision_changed" | "item_not_found"),
                 )) => Ok(CommandResponse::err(code)),
@@ -1020,8 +1072,16 @@ fn execute_command(
             }
         }
         CommandRequest::SetSourceDeletePending { mut id, pending } => {
+            let start_epoch = expected_epoch.unwrap_or_else(current_wipe_epoch);
+            if current_wipe_epoch() != start_epoch {
+                id.zeroize();
+                return Ok(CommandResponse::err("vault_locked_mid_operation"));
+            }
             let res = engine.set_source_delete_pending(&id, pending);
             id.zeroize();
+            if current_wipe_epoch() != start_epoch {
+                return Ok(CommandResponse::err("vault_locked_mid_operation"));
+            }
             let item = res?;
             let mut resp = CommandResponse::ok_status(engine.status()?);
             resp.item = Some(item);
@@ -1050,10 +1110,34 @@ fn execute_command(
             Ok(resp)
         }
         CommandRequest::ImportShvault {
-            archive_b64,
+            mut archive_b64,
             mut export_passphrase,
         } => {
-            let raw = b64_decode(&archive_b64)?;
+            let start_epoch = expected_epoch.unwrap_or_else(current_wipe_epoch);
+            if current_wipe_epoch() != start_epoch {
+                archive_b64.zeroize();
+                if let Some(mut ep) = export_passphrase.take() {
+                    ep.zeroize();
+                }
+                return Ok(CommandResponse::err("vault_locked_mid_operation"));
+            }
+            let raw_res = b64_decode(&archive_b64);
+            archive_b64.zeroize();
+            let raw = match raw_res {
+                Ok(r) => Zeroizing::new(r),
+                Err(err) => {
+                    if let Some(mut ep) = export_passphrase.take() {
+                        ep.zeroize();
+                    }
+                    return Err(err);
+                }
+            };
+            if current_wipe_epoch() != start_epoch {
+                if let Some(mut ep) = export_passphrase.take() {
+                    ep.zeroize();
+                }
+                return Ok(CommandResponse::err("vault_locked_mid_operation"));
+            }
             let pass_ref = export_passphrase
                 .as_deref()
                 .filter(|s| !s.is_empty())
@@ -1061,6 +1145,9 @@ fn execute_command(
             let res = engine.import_pq_shvault(&raw, pass_ref);
             if let Some(mut ep) = export_passphrase.take() {
                 ep.zeroize();
+            }
+            if current_wipe_epoch() != start_epoch {
+                return Ok(CommandResponse::err("vault_locked_mid_operation"));
             }
             let count = res?;
             let mut resp = CommandResponse::ok_status(engine.status()?);
@@ -1116,15 +1203,16 @@ fn execute_command(
                 stream_id.zeroize();
                 return Ok(CommandResponse::err("zeroized_during_stream"));
             }
-            let res = engine.stream_finish_with_digest(&stream_id);
+            let res = engine.stream_finish_with_digest_and_durability(&stream_id);
             stream_id.zeroize();
-            let (item_opt, stream_b3) = res?;
+            let (item_opt, stream_b3, catalog_durable) = res?;
             if !epoch_matches(expected_epoch) {
                 return Ok(CommandResponse::err("zeroized_during_stream"));
             }
             let mut resp = CommandResponse::ok_status(engine.status()?);
             resp.item = item_opt;
             resp.stream_blake3_hex = Some(stream_b3);
+            resp.catalog_durable = catalog_durable;
             Ok(resp)
         }
         CommandRequest::StreamAbort { mut stream_id } => {

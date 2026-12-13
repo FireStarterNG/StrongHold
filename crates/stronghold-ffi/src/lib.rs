@@ -1435,4 +1435,399 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         Ok(())
     }
+
+    #[cfg(unix)]
+    unsafe extern "C" fn child_chained_samask_verifier(
+        _sig: libc::c_int,
+        _info: *mut libc::siginfo_t,
+        _ucontext: *mut libc::c_void,
+    ) {
+        let mut cur_mask: libc::sigset_t = unsafe { core::mem::zeroed() };
+        let rc =
+            unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, core::ptr::null(), &raw mut cur_mask) };
+        let blocked = unsafe { libc::sigismember(&raw const cur_mask, libc::SIGUSR1) };
+        if rc == 0 && blocked == 1 && crate::key_arena::all_arena_bytes_zero() {
+            unsafe { libc::_exit(52) };
+        }
+        unsafe { libc::_exit(98) };
+    }
+
+    #[test]
+    fn key_arena_wipe_racing_unmask_never_yields_a_wrong_key()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::RwLock;
+        use std::sync::atomic::AtomicUsize;
+
+        let _serial = GLOBAL_FFI_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _ = crate::key_arena::ensure_initialized();
+        zeroize_global_engine();
+
+        const ROUNDS: usize = 4_000;
+        let slot: RwLock<Option<(ArenaProtectedKey32, [u8; 32])>> = RwLock::new(None);
+        let round_seq = AtomicUsize::new(0);
+        let readers_entered = AtomicUsize::new(0);
+        let readers_done = AtomicUsize::new(0);
+        let wrong_key_observed = AtomicBool::new(false);
+        let alloc_stop = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            for _reader_id in 0..2 {
+                scope.spawn(|| {
+                    for r in 1..=ROUNDS {
+                        while round_seq.load(Ordering::Acquire) < r {
+                            core::hint::spin_loop();
+                        }
+                        if round_seq.load(Ordering::Acquire) > ROUNDS {
+                            break;
+                        }
+                        let guard = slot.read().unwrap_or_else(PoisonError::into_inner);
+                        readers_entered.fetch_add(1, Ordering::SeqCst);
+                        if let Some((ref protected, ref expected)) = *guard {
+                            for _ in 0..32 {
+                                if let Some(unmasked) = protected.try_unmask()
+                                    && unmasked.as_bytes() != expected
+                                {
+                                    wrong_key_observed.store(true, Ordering::SeqCst);
+                                }
+                            }
+                        }
+                        drop(guard);
+                        readers_done.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+
+            let alloc_wrong = &wrong_key_observed;
+            let alloc_flag = &alloc_stop;
+            scope.spawn(move || {
+                let mut counter = 0u8;
+                while !alloc_flag.load(Ordering::Relaxed) {
+                    counter = counter.wrapping_add(1);
+                    let secret = [counter ^ 0x3C; 32];
+                    if let Ok(k) = ArenaProtectedKey32::new(secret)
+                        && let Some(u) = k.try_unmask()
+                        && u.as_bytes() != &secret
+                    {
+                        alloc_wrong.store(true, Ordering::SeqCst);
+                    }
+                    std::thread::yield_now();
+                }
+            });
+
+            for r in 1..=ROUNDS {
+                let mut secret = [0u8; 32];
+                for (i, b) in secret.iter_mut().enumerate() {
+                    let r_byte = (r & 0xFF) as u8;
+                    let i_byte = (i & 0xFF) as u8;
+                    *b = r_byte
+                        .wrapping_mul(37)
+                        .wrapping_add(i_byte.wrapping_mul(13))
+                        ^ 0xA5;
+                }
+                if secret == [0u8; 32] {
+                    secret[0] = 0x5A;
+                }
+                let protected = loop {
+                    if let Ok(k) = ArenaProtectedKey32::new(secret) {
+                        break k;
+                    }
+                    std::thread::yield_now();
+                };
+                {
+                    let mut w = slot.write().unwrap_or_else(PoisonError::into_inner);
+                    *w = Some((protected, secret));
+                }
+                readers_entered.store(0, Ordering::SeqCst);
+                readers_done.store(0, Ordering::SeqCst);
+                round_seq.store(r, Ordering::Release);
+
+                while readers_entered.load(Ordering::Acquire) < 2 {
+                    core::hint::spin_loop();
+                }
+                crate::key_arena::wipe_all_key_arena_slots();
+
+                while readers_done.load(Ordering::Acquire) < 2 {
+                    core::hint::spin_loop();
+                }
+                {
+                    let mut w = slot.write().unwrap_or_else(PoisonError::into_inner);
+                    if let Some((ref protected, _)) = *w {
+                        assert!(
+                            protected.try_unmask().is_none(),
+                            "wiped ArenaProtectedKey32 must fail closed after round {r}"
+                        );
+                    }
+                    *w = None;
+                }
+            }
+
+            alloc_stop.store(true, Ordering::Relaxed);
+        });
+
+        assert!(
+            !wrong_key_observed.load(Ordering::SeqCst),
+            "ArenaProtectedKey32::try_unmask() yielded a torn/wrong key during concurrent wipe!"
+        );
+
+        // Verify `SIG_IGN` preservation and `sa_mask` forwarding in isolated forked children.
+        #[cfg(unix)]
+        {
+            // 1. `SIG_IGN` on `SIGABRT` must be honored (neither called as fn ptr nor reset to `SIG_DFL`).
+            let pid_ign = unsafe { libc::fork() };
+            assert!(pid_ign >= 0);
+            if pid_ign == 0 {
+                let Ok(child_key) = ArenaProtectedKey32::new([0x7Eu8; 32]) else {
+                    unsafe { libc::_exit(81) };
+                };
+                let mut ign_act: libc::sigaction = unsafe { core::mem::zeroed() };
+                let _ = unsafe { libc::sigemptyset(&raw mut ign_act.sa_mask) };
+                ign_act.sa_sigaction = libc::SIG_IGN;
+                if unsafe {
+                    libc::sigaction(libc::SIGABRT, &raw const ign_act, core::ptr::null_mut())
+                } != 0
+                {
+                    unsafe { libc::_exit(82) };
+                }
+                crate::key_arena::reinstall_fatal_signal_handlers_for_test();
+                let _ = unsafe { libc::raise(libc::SIGABRT) };
+                if child_key.try_unmask().is_none() && crate::key_arena::all_arena_bytes_zero() {
+                    unsafe { libc::_exit(51) };
+                }
+                unsafe { libc::_exit(83) };
+            }
+            let mut st_ign: libc::c_int = 0;
+            assert_eq!(
+                unsafe { libc::waitpid(pid_ign, &raw mut st_ign, 0) },
+                pid_ign
+            );
+            assert!(libc::WIFEXITED(st_ign) && libc::WEXITSTATUS(st_ign) == 51);
+
+            // 2. Previous handler's `sa_mask` (`SIGUSR1`) must be blocked during chained execution.
+            let pid_mask = unsafe { libc::fork() };
+            assert!(pid_mask >= 0);
+            if pid_mask == 0 {
+                let Ok(_child_key) = ArenaProtectedKey32::new([0x6Du8; 32]) else {
+                    unsafe { libc::_exit(84) };
+                };
+                let mut prev_act: libc::sigaction = unsafe { core::mem::zeroed() };
+                let _ = unsafe { libc::sigemptyset(&raw mut prev_act.sa_mask) };
+                let _ = unsafe { libc::sigaddset(&raw mut prev_act.sa_mask, libc::SIGUSR1) };
+                prev_act.sa_sigaction =
+                    child_chained_samask_verifier as *const () as libc::sighandler_t;
+                prev_act.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+                if unsafe {
+                    libc::sigaction(libc::SIGABRT, &raw const prev_act, core::ptr::null_mut())
+                } != 0
+                {
+                    unsafe { libc::_exit(85) };
+                }
+                crate::key_arena::reinstall_fatal_signal_handlers_for_test();
+                let _ = unsafe { libc::raise(libc::SIGABRT) };
+                unsafe { libc::_exit(86) };
+            }
+            let mut st_mask: libc::c_int = 0;
+            assert_eq!(
+                unsafe { libc::waitpid(pid_mask, &raw mut st_mask, 0) },
+                pid_mask
+            );
+            assert!(libc::WIFEXITED(st_mask) && libc::WEXITSTATUS(st_mask) == 52);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_put_item_and_zeroize_never_corrupts_catalog_with_torn_vmk()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _serial = GLOBAL_FFI_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let tmp = std::env::temp_dir().join(format!(
+            "stronghold_ffi_concurrent_put_zeroize_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp)?;
+
+        let k0 = b64_encode(&[0x31; 32]);
+        let k1 = b64_encode(&[0x32; 32]);
+
+        let init_resp: serde_json::Value = serde_json::from_str(&dispatch_global_json(
+            serde_json::json!({
+                "cmd": "init_storage",
+                "storage_root": tmp.to_string_lossy()
+            })
+            .to_string(),
+        ))?;
+        assert_eq!(init_resp["ok"], true);
+        assert!(init_resp["status"]["key_arena_mlocked"].is_boolean());
+
+        let prov_resp: serde_json::Value = serde_json::from_str(&dispatch_global_json(
+            serde_json::json!({
+                "cmd": "provision",
+                "primary_passphrase": "torn-vmk-race-primary",
+                "duress_passphrase": "654321",
+                "arm_biometric_duress": false,
+                "seed_sample_decoy": false,
+                "hw_k0_b64": k0,
+                "hw_k1_b64": k1,
+                "fast_test_kdf": true
+            })
+            .to_string(),
+        ))?;
+        assert_eq!(prov_resp["ok"], true);
+
+        let anchor_payload_b64 = b64_encode(b"immutable-anchor-survives-all-250-race-cycles");
+        let anchor_put: serde_json::Value = serde_json::from_str(&dispatch_global_json(
+            serde_json::json!({
+                "cmd": "put_item",
+                "kind": "note",
+                "title": "PrimaryCatalogAnchor",
+                "subtitle": "b1-regression",
+                "tags": ["anchor"],
+                "mime_type": "text/plain",
+                "payload_b64": anchor_payload_b64
+            })
+            .to_string(),
+        ))?;
+        assert_eq!(anchor_put["ok"], true);
+        assert_eq!(anchor_put["catalog_durable"], true);
+        let anchor_id = anchor_put["item"]["id"]
+            .as_str()
+            .ok_or("missing anchor item id")?
+            .to_owned();
+
+        // Pre-mint a fixed scratch item ID so repeated concurrent updates overwrite in place
+        // without unbounded catalog growth across 250 cycles.
+        let scratch_put: serde_json::Value = serde_json::from_str(&dispatch_global_json(
+            serde_json::json!({
+                "cmd": "put_item",
+                "kind": "note",
+                "title": "ScratchMutableNote",
+                "subtitle": "cycle-init",
+                "tags": ["race"],
+                "mime_type": "text/plain",
+                "payload_b64": b64_encode(&[0x42u8; 2048])
+            })
+            .to_string(),
+        ))?;
+        assert_eq!(scratch_put["ok"], true);
+        let scratch_id = scratch_put["item"]["id"]
+            .as_str()
+            .ok_or("missing scratch item id")?
+            .to_owned();
+        zeroize_global_engine();
+
+        let cycle_payload_b64 = b64_encode(&[0x5Au8; 4096]);
+        let unlock_cmd = serde_json::json!({
+            "cmd": "unlock_passphrase",
+            "passphrase": "torn-vmk-race-primary",
+            "hw_k0_b64": k0,
+            "hw_k1_b64": k1
+        })
+        .to_string();
+
+        for cycle in 0..250usize {
+            let unlock_resp: serde_json::Value =
+                serde_json::from_str(&dispatch_global_json(unlock_cmd.clone()))?;
+            assert_eq!(
+                unlock_resp["ok"], true,
+                "Primary unlock failed at cycle {cycle}: {unlock_resp}"
+            );
+
+            // Verify catalog loads and anchor item reads back cleanly at the start of every cycle.
+            let list_resp: serde_json::Value = serde_json::from_str(&dispatch_global_json(
+                serde_json::json!({
+                    "cmd": "list_items",
+                    "query": "PrimaryCatalogAnchor"
+                })
+                .to_string(),
+            ))?;
+            assert_eq!(list_resp["ok"], true);
+            assert_eq!(
+                list_resp["items"].as_array().map(Vec::len),
+                Some(1),
+                "anchor item missing at cycle {cycle}"
+            );
+
+            let put_cmd = serde_json::json!({
+                "cmd": "put_item",
+                "id": scratch_id,
+                "kind": "note",
+                "title": "ScratchMutableNote",
+                "subtitle": format!("cycle-{cycle}"),
+                "tags": ["race"],
+                "mime_type": "text/plain",
+                "payload_b64": cycle_payload_b64
+            })
+            .to_string();
+
+            let writer_started = AtomicBool::new(false);
+            let bad_response = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let ws = &writer_started;
+                let br = &bad_response;
+                scope.spawn(move || {
+                    ws.store(true, Ordering::SeqCst);
+                    for _ in 0..3 {
+                        let raw = dispatch_global_json(put_cmd.clone());
+                        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                            br.store(true, Ordering::SeqCst);
+                            return;
+                        };
+                        if val["ok"] == true {
+                            if val["catalog_durable"] != true {
+                                br.store(true, Ordering::SeqCst);
+                            }
+                        } else if val["ok"] != false {
+                            br.store(true, Ordering::SeqCst);
+                        }
+                    }
+                });
+
+                while !writer_started.load(Ordering::Acquire) {
+                    core::hint::spin_loop();
+                }
+                for _ in 0..((cycle % 16) * 64) {
+                    core::hint::spin_loop();
+                }
+                zeroize_global_engine();
+            });
+
+            assert!(
+                !bad_response.load(Ordering::SeqCst),
+                "invalid PutItem JSON response during concurrent wipe at cycle {cycle}"
+            );
+            // Guarantee locked state before next cycle's unlock check.
+            zeroize_global_engine();
+        }
+
+        // Final cycle verification: Primary unlocks and reads anchor payload byte-for-byte.
+        let final_unlock: serde_json::Value =
+            serde_json::from_str(&dispatch_global_json(unlock_cmd))?;
+        assert_eq!(final_unlock["ok"], true);
+        let final_get: serde_json::Value = serde_json::from_str(&dispatch_global_json(
+            serde_json::json!({
+                "cmd": "get_item",
+                "id": anchor_id
+            })
+            .to_string(),
+        ))?;
+        assert_eq!(final_get["ok"], true);
+        let final_bytes = b64_decode(
+            final_get["payload_b64"]
+                .as_str()
+                .ok_or("missing final payload_b64")?,
+        )?;
+        assert_eq!(
+            final_bytes.as_slice(),
+            b"immutable-anchor-survives-all-250-race-cycles"
+        );
+
+        zeroize_global_engine();
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
+    }
 }

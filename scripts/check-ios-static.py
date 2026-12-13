@@ -104,6 +104,52 @@ def validate_swift_version_text(proj_yml: str) -> None:
             )
 
 
+def validate_infoplist_setting_text(proj_yml: str) -> None:
+    stripped_lines = [re.sub(r"#.*$", "", line) for line in proj_yml.splitlines()]
+    cleaned = "\n".join(stripped_lines)
+
+    has_infoplist_under_settings = False
+    settings_indent: int | None = None
+    for line in stripped_lines:
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if settings_indent is not None and indent <= settings_indent:
+            settings_indent = None
+        if re.match(r"^\s*settings:\s*$", line):
+            settings_indent = indent
+            continue
+        if settings_indent is not None and re.match(r'^\s*INFOPLIST_FILE:\s*"?Info\.plist"?\s*$', line):
+            has_infoplist_under_settings = True
+
+    if not has_infoplist_under_settings:
+        raise ValueError(
+            "check-ios-static: mobile/ios/project.yml must declare `INFOPLIST_FILE: Info.plist` under `settings:`"
+        )
+
+    if re.search(r'^\s*info:\s*\{[^}]*\bpath:\s*"?Info\.plist"?', cleaned, flags=re.MULTILINE):
+        raise ValueError(
+            "check-ios-static: mobile/ios/project.yml declares an inline `info:` block with `path: Info.plist`, "
+            "which causes `xcodegen generate` to clobber the tracked Info.plist"
+        )
+
+    info_indent: int | None = None
+    for line in stripped_lines:
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if info_indent is not None:
+            if indent <= info_indent:
+                info_indent = None
+            elif re.match(r'^\s*path:\s*"?Info\.plist"?\s*$', line):
+                raise ValueError(
+                    "check-ios-static: mobile/ios/project.yml declares an `info:` block with `path: Info.plist`, "
+                    "which causes `xcodegen generate` to clobber the tracked Info.plist"
+                )
+        if re.match(r"^\s*info:\s*$", line):
+            info_indent = indent
+
+
 def validate_secure_enclave_text(raw_swift: str) -> None:
     se_src = strip_swift_comments_and_strings(raw_swift)
     fn_match = re.search(r"\bfunc\s+createHardwareKey\b[^{]*\{", se_src)
@@ -291,12 +337,38 @@ def run_mutation_self_tests() -> None:
         '}',
         "self_test_cross_type_multiline.swift",
     )
+    must_fail(
+        validate_infoplist_setting_text,
+        "targets:\n"
+        "  StrongHold:\n"
+        "    info:\n"
+        "      path: Info.plist\n"
+        "    settings:\n"
+        "      base:\n"
+        "        INFOPLIST_FILE: Info.plist\n",
+    )
+    must_fail(
+        validate_infoplist_setting_text,
+        "targets:\n"
+        "  StrongHold:\n"
+        "    settings:\n"
+        "      base:\n"
+        "        PRODUCT_NAME: StrongHold\n",
+    )
+    must_fail(
+        validate_infoplist_setting_text,
+        "targets:\n"
+        "  StrongHold:\n"
+        "    INFOPLIST_FILE: Info.plist\n",
+    )
 
 
 def main() -> int:
     run_mutation_self_tests()
     try:
-        validate_swift_version_text((REPO_ROOT / "mobile/ios/project.yml").read_text(encoding="utf-8"))
+        proj_yml = (REPO_ROOT / "mobile/ios/project.yml").read_text(encoding="utf-8")
+        validate_swift_version_text(proj_yml)
+        validate_infoplist_setting_text(proj_yml)
         validate_secure_enclave_text(
             (REPO_ROOT / "mobile/ios/Sources/StrongHoldApp/SecureEnclaveCustody.swift").read_text(encoding="utf-8")
         )
@@ -319,8 +391,8 @@ def main() -> int:
         raise SystemExit(str(exc)) from exc
 
     print(
-        "ios-static OK (7 mutation self-tests, SWIFT_VERSION, SecureEnclave #else guard, "
-        "C-ABI symbols, cross-type @MainActor nonisolated statics incl. string interpolations)"
+        "ios-static OK (10 mutation self-tests, SWIFT_VERSION, INFOPLIST_FILE XcodeGen guard, "
+        "SecureEnclave #else guard, C-ABI symbols, cross-type @MainActor nonisolated statics incl. string interpolations)"
     )
     return 0
 

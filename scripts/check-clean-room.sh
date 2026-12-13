@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Scans tracked/hidden repository sources (including binary files), full compiled artifacts
-# (`dist/*.apk` contents + ZIP entry names, `dist/ios/**/*.{a,h}`), ALL Git objects (`git cat-file
+# (`dist/*.apk` / `dist/*.ipa` contents + ZIP entry names, `dist/ios/**/*.{a,h}`), ALL Git objects (`git cat-file
 # --batch-all-objects`), `.git/` metadata files (`FETCH_HEAD`, `ORIG_HEAD`, `config`, `logs/`, refs),
 # and commit author/committer timezone offsets (must be `+0000` UTC) — failing closed on scanner
 # errors and reporting match counts only (never echoing matched denylist strings or filenames).
@@ -49,6 +49,8 @@ exclude_globs=(
   -g '!**/build/**'
   -g '!**/.gradle/**'
   -g '!.gradle-user-home/**'
+  -g '!mobile/android/local.properties'
+  -g '!mobile/ios/*.xcodeproj/**'
   -g '!.signing/**'
   -g '!.offload.lock'
   -g '!.last-verified-manifest.json'
@@ -99,9 +101,9 @@ fi
 rg --files --hidden --no-ignore "${exclude_globs[@]}" . > "$scratch/repo_paths"
 scan_file_blob "repository file paths" "$scratch/repo_paths"
 
-# 3. Scan ENTIRE unzipped `.apk` archives (entry payloads + ZIP filenames) and iOS `.a` / `.h` artifacts
+# 3. Scan ENTIRE unzipped `.apk` / `.ipa` archives (entry payloads + ZIP filenames) and iOS `.a` / `.h` artifacts
 shopt -s nullglob
-binary_targets=(dist/*.apk dist/ios/*.a dist/ios/*/*.a dist/ios/*.h dist/ios/*/*.h)
+binary_targets=(dist/*.apk dist/*.ipa dist/ios/*.a dist/ios/*/*.a dist/ios/*.h dist/ios/*/*.h)
 shopt -u nullglob
 for artifact in "${binary_targets[@]}"; do
   [[ -f "$artifact" ]] || continue
@@ -112,6 +114,12 @@ for artifact in "${binary_targets[@]}"; do
     strings -n 6 "$scratch/apk_blob" > "$scratch/apk_strings"
     scan_file_blob "Android APK archive" "$scratch/apk_strings"
     rm -f "$scratch/apk_blob" "$scratch/apk_strings"
+  elif [[ "$artifact" == *.ipa ]]; then
+    unzip -p "$artifact" > "$scratch/ipa_blob"
+    unzip -Z -1 "$artifact" >> "$scratch/ipa_blob"
+    strings -n 6 "$scratch/ipa_blob" > "$scratch/ipa_strings"
+    scan_file_blob "iOS IPA archive" "$scratch/ipa_strings"
+    rm -f "$scratch/ipa_blob" "$scratch/ipa_strings"
   elif [[ "$artifact" == *.a ]]; then
     strings -n 6 "$artifact" > "$scratch/ar_strings"
     scan_file_blob "iOS static archive" "$scratch/ar_strings"

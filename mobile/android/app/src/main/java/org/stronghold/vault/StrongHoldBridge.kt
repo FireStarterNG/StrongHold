@@ -20,6 +20,7 @@ data class VaultStatusUi(
     val initialized: Boolean = false,
     val unlocked: Boolean = false,
     val duressPending: Boolean = false,
+    val keyArenaMlocked: Boolean = false,
     val itemCount: Int = 0,
     val quickDropAvailable: Boolean = false,
     val pqKemFingerprintHex: String? = null,
@@ -94,7 +95,9 @@ data class DispatchResult(
     val previewB64: String? = null,
     val blake3Hex: String? = null,
     val streamBlake3Hex: String? = null,
-    val bytesWritten: Long? = null
+    val bytesWritten: Long? = null,
+    val catalogDurable: Boolean? = null,
+    val cleanupIncomplete: Boolean? = null
 )
 
 /**
@@ -435,6 +438,7 @@ object StrongHoldBridge {
                     initialized = it.optBoolean("initialized", false),
                     unlocked = it.optBoolean("unlocked", false),
                     duressPending = it.optBoolean("duress_pending", false),
+                    keyArenaMlocked = it.optBoolean("key_arena_mlocked", false),
                     itemCount = it.optInt("item_count", 0),
                     quickDropAvailable = it.optBoolean("quick_drop_available", false),
                     pqKemFingerprintHex = it.optString("pq_kem_fingerprint_hex", "")
@@ -509,6 +513,16 @@ object StrongHoldBridge {
             } else {
                 null
             }
+            val catalogDurable = if (root.has("catalog_durable") && !root.isNull("catalog_durable")) {
+                root.optBoolean("catalog_durable")
+            } else {
+                null
+            }
+            val cleanupIncomplete = if (root.has("cleanup_incomplete") && !root.isNull("cleanup_incomplete")) {
+                root.optBoolean("cleanup_incomplete")
+            } else {
+                null
+            }
 
             DispatchResult(
                 ok = ok,
@@ -526,7 +540,9 @@ object StrongHoldBridge {
                 previewB64 = previewB64,
                 blake3Hex = blake3Hex,
                 streamBlake3Hex = streamBlake3Hex,
-                bytesWritten = bytesWritten
+                bytesWritten = bytesWritten,
+                catalogDurable = catalogDurable,
+                cleanupIncomplete = cleanupIncomplete
             )
         } catch (e: Exception) {
             DispatchResult(ok = false, error = "bridge_parse_error: ${e.message}")

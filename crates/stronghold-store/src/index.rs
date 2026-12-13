@@ -1,7 +1,7 @@
 //! Pure-Rust `ZeroizeOnDrop` In-RAM Vault Catalog, Tokenized Full-Text Search, & Chunked Payload Persistence.
 
 use std::collections::BTreeSet;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::Path;
 
@@ -12,7 +12,8 @@ use stronghold_crypto::{Csprng, Key32, derive_subkey, open_aead, seal_aead};
 
 use crate::{
     CHUNK_PLAIN_MAX, PAGE_BYTES, PAGE_DATA_CAP, STREAM_CHUNK_PLAIN_MAX, StoreError, block_path,
-    decode_pages, encode_pages, hex_encode_16, shred_and_unlink, write_synced,
+    decode_pages, encode_pages, hex_encode_16, shred_and_unlink, shred_block_ids,
+    verify_first_page_only, write_synced, write_synced_durable,
 };
 
 /// Maximum payload size per item in `v0.2.0` (`2 GiB` = `2,147,483,648` bytes via `4 MiB` chunk streaming).
@@ -102,6 +103,10 @@ pub struct ItemSummary {
     pub revision_tag: String,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Encrypted item record stored inside the compartment's in-RAM catalog.
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct VaultItemMeta {
@@ -122,7 +127,7 @@ pub struct VaultItemMeta {
     /// Lowercase searchable text cached strictly inside encrypted index pages / unlocked RAM.
     pub search_body: String,
     /// True when imported via "Move into vault" until post-verify source URI deletion is confirmed.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub source_delete_pending: bool,
 }
 
@@ -305,7 +310,38 @@ impl VaultCatalog {
         vmk: &Key32,
         rng: &mut dyn Csprng,
     ) -> Result<(), StoreError> {
+        self.save_to_disk_durable(store_dir, vault_id, index_block_id, vmk, rng)
+            .map(|_| ())
+    }
+
+    /// Persists the `VaultCatalog` to disk like [`Self::save_to_disk`] and reports whether the
+    /// post-rename parent-directory `sync_all()` succeeded (`Ok(true)`) or failed (`Ok(false)`).
+    ///
+    /// # Errors
+    /// Returns [`StoreError::CatalogCapacityExceeded`] if the encoded catalog would exceed `32 MiB`,
+    /// [`StoreError::Crypto`] if an existing index block does not authenticate under `vmk`, or
+    /// another [`StoreError`] on serialization, encryption, or I/O failure.
+    pub fn save_to_disk_durable(
+        &self,
+        store_dir: &Path,
+        vault_id: &[u8; 32],
+        index_block_id: &[u8; 16],
+        vmk: &Key32,
+        rng: &mut dyn Csprng,
+    ) -> Result<bool, StoreError> {
         let idx_key = derive_subkey(vmk, vault_id, "catalog.index")?;
+        let target = block_path(store_dir, index_block_id);
+        if target.is_file() {
+            let len = fs::metadata(&target).map_err(|_| StoreError::Io)?.len();
+            if len >= (PAGE_BYTES as u64) && len.is_multiple_of(PAGE_BYTES as u64) {
+                let total_pages = u32::try_from(len / (PAGE_BYTES as u64))
+                    .map_err(|_| StoreError::CatalogCapacityExceeded)?;
+                let mut f = File::open(&target).map_err(|_| StoreError::Io)?;
+                let mut page0 = [0u8; PAGE_BYTES];
+                f.read_exact(&mut page0).map_err(|_| StoreError::Io)?;
+                verify_first_page_only(&idx_key, vault_id, index_block_id, &page0, total_pages)?;
+            }
+        }
         let json_bytes = Zeroizing::new(
             serde_json::to_vec(self)
                 .map_err(|_| StoreError::CorruptFormat("catalog_json_encode"))?,
@@ -314,7 +350,7 @@ impl VaultCatalog {
             return Err(StoreError::CatalogCapacityExceeded);
         }
         let paged = encode_pages(&idx_key, vault_id, index_block_id, &json_bytes, rng)?;
-        write_synced(&block_path(store_dir, index_block_id), &paged)
+        write_synced_durable(&target, &paged)
     }
 
     /// Queries items sorted newest-first, applying optional multi-token full-text search and kind filter.
@@ -437,6 +473,48 @@ impl VaultCatalog {
         now_unix: u64,
         rng: &mut dyn Csprng,
     ) -> Result<ItemSummary, StoreError> {
+        self.put_item_with_source_delete_pending_durable(
+            store_dir,
+            vault_id,
+            index_block_id,
+            vmk,
+            existing_id,
+            kind,
+            title,
+            subtitle,
+            tags,
+            mime_type,
+            payload,
+            source_delete_pending,
+            now_unix,
+            rng,
+        )
+        .map(|(summary, _)| summary)
+    }
+
+    /// Variant of [`Self::put_item_with_source_delete_pending`] also reporting whether the catalog
+    /// commit's post-rename parent-directory `sync_all()` succeeded (`catalog_durable`).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if `payload.len() > 64 MiB` or encryption/disk I/O fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_item_with_source_delete_pending_durable(
+        &mut self,
+        store_dir: &Path,
+        vault_id: &[u8; 32],
+        index_block_id: &[u8; 16],
+        vmk: &Key32,
+        existing_id: Option<[u8; 16]>,
+        kind: ItemKind,
+        title: String,
+        subtitle: String,
+        tags: Vec<String>,
+        mime_type: String,
+        payload: &[u8],
+        source_delete_pending: bool,
+        now_unix: u64,
+        rng: &mut dyn Csprng,
+    ) -> Result<(ItemSummary, bool), StoreError> {
         let payload_len = payload.len() as u64;
         if payload_len > MAX_ITEM_PAYLOAD_BYTES {
             return Err(StoreError::PayloadTooLarge);
@@ -517,23 +595,27 @@ impl VaultCatalog {
 
         // Persist the updated catalog BEFORE shredding/unlinking the replaced item's old .blk chunks
         // so an interrupted save can never leave the on-disk catalog pointing to deleted chunks.
-        if let Err(err) = self.save_to_disk(store_dir, vault_id, index_block_id, vmk, rng) {
-            let _ = self.items.pop();
-            if let Some((pos, old)) = replaced_entry {
-                self.items.insert(pos, old);
-            }
-            for new_blk in &chunk_blocks {
-                let _ = shred_and_unlink(&block_path(store_dir, new_blk), rng);
-            }
-            return Err(err);
-        }
+        let catalog_durable =
+            match self.save_to_disk_durable(store_dir, vault_id, index_block_id, vmk, rng) {
+                Ok(durable) => durable,
+                Err(err) => {
+                    let _ = self.items.pop();
+                    if let Some((pos, old)) = replaced_entry {
+                        self.items.insert(pos, old);
+                    }
+                    for new_blk in &chunk_blocks {
+                        let _ = shred_and_unlink(&block_path(store_dir, new_blk), rng);
+                    }
+                    return Err(err);
+                }
+            };
 
         if let Some((_, old)) = replaced_entry {
             for old_blk in &old.chunk_blocks {
                 let _ = shred_and_unlink(&block_path(store_dir, old_blk), rng);
             }
         }
-        Ok(summary)
+        Ok((summary, catalog_durable))
     }
 
     /// Stream-reassembles and decrypts an item's payload strictly into volatile `Zeroizing<Vec<u8>>` RAM (`0` temp files).
@@ -585,8 +667,12 @@ impl VaultCatalog {
 
     /// Cryptographically shreds an item's payload blocks from flash and removes it from the catalog.
     ///
+    /// Returns `Ok(true)` if all payload chunk `.blk` files were shredded cleanly after the catalog
+    /// commit landed on disk, or `Ok(false)` if catalog deletion committed cleanly on disk while one
+    /// or more chunk files encountered a post-commit shred error.
+    ///
     /// # Errors
-    /// Returns [`StoreError`] if `item_id` is absent or I/O fails.
+    /// Returns [`StoreError`] if `item_id` is absent or saving the updated catalog fails.
     pub fn delete_item(
         &mut self,
         store_dir: &Path,
@@ -595,7 +681,7 @@ impl VaultCatalog {
         vmk: &Key32,
         item_id: &[u8; 16],
         rng: &mut dyn Csprng,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let pos = self
             .items
             .iter()
@@ -607,10 +693,8 @@ impl VaultCatalog {
             self.items.insert(pos, removed);
             return Err(err);
         }
-        for blk_id in &removed.chunk_blocks {
-            shred_and_unlink(&block_path(store_dir, blk_id), rng)?;
-        }
-        Ok(())
+        let shred_res = shred_block_ids(store_dir, &removed.chunk_blocks, rng);
+        Ok(shred_res.is_ok())
     }
 
     /// Encrypts up to `STREAM_CHUNK_PLAIN_MAX` (`4 MiB`) of plaintext into a single headerless
@@ -706,13 +790,61 @@ impl VaultCatalog {
         tags: Vec<String>,
         mime_type: String,
         dek: &Key32,
-        mut chunk_blocks: Vec<[u8; 16]>,
+        chunk_blocks: Vec<[u8; 16]>,
         total_bytes: u64,
         search_body: String,
         source_delete_pending: bool,
         now_unix: u64,
         rng: &mut dyn Csprng,
     ) -> Result<ItemSummary, StoreError> {
+        self.commit_prewritten_item_with_source_delete_pending_durable(
+            store_dir,
+            vault_id,
+            index_block_id,
+            vmk,
+            existing_id,
+            kind,
+            title,
+            subtitle,
+            tags,
+            mime_type,
+            dek,
+            chunk_blocks,
+            total_bytes,
+            search_body,
+            source_delete_pending,
+            now_unix,
+            rng,
+        )
+        .map(|(summary, _)| summary)
+    }
+
+    /// Variant of [`Self::commit_prewritten_item_with_source_delete_pending`] also reporting whether
+    /// the catalog commit's post-rename parent-directory `sync_all()` succeeded (`catalog_durable`).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if `total_bytes > MAX_ITEM_PAYLOAD_BYTES` or catalog save fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_prewritten_item_with_source_delete_pending_durable(
+        &mut self,
+        store_dir: &Path,
+        vault_id: &[u8; 32],
+        index_block_id: &[u8; 16],
+        vmk: &Key32,
+        existing_id: Option<[u8; 16]>,
+        kind: ItemKind,
+        title: String,
+        subtitle: String,
+        tags: Vec<String>,
+        mime_type: String,
+        dek: &Key32,
+        mut chunk_blocks: Vec<[u8; 16]>,
+        total_bytes: u64,
+        search_body: String,
+        source_delete_pending: bool,
+        now_unix: u64,
+        rng: &mut dyn Csprng,
+    ) -> Result<(ItemSummary, bool), StoreError> {
         if total_bytes > MAX_ITEM_PAYLOAD_BYTES {
             return Err(StoreError::PayloadTooLarge);
         }
@@ -772,16 +904,20 @@ impl VaultCatalog {
         let summary = meta.to_summary();
         self.items.push(meta);
 
-        if let Err(err) = self.save_to_disk(store_dir, vault_id, index_block_id, vmk, rng) {
-            let _ = self.items.pop();
-            if let Some((pos, old)) = replaced_entry {
-                self.items.insert(pos, old);
-            }
-            if let Some(empty_id) = minted_empty_blk {
-                let _ = shred_and_unlink(&block_path(store_dir, &empty_id), rng);
-            }
-            return Err(err);
-        }
+        let catalog_durable =
+            match self.save_to_disk_durable(store_dir, vault_id, index_block_id, vmk, rng) {
+                Ok(durable) => durable,
+                Err(err) => {
+                    let _ = self.items.pop();
+                    if let Some((pos, old)) = replaced_entry {
+                        self.items.insert(pos, old);
+                    }
+                    if let Some(empty_id) = minted_empty_blk {
+                        let _ = shred_and_unlink(&block_path(store_dir, &empty_id), rng);
+                    }
+                    return Err(err);
+                }
+            };
 
         if let Some((_, old)) = replaced_entry {
             for old_blk in &old.chunk_blocks {
@@ -790,7 +926,7 @@ impl VaultCatalog {
                 }
             }
         }
-        Ok(summary)
+        Ok((summary, catalog_durable))
     }
 
     /// Returns `(ItemSummary, chunk_count)` without reading or decrypting any payload `.blk` files.
@@ -1422,6 +1558,184 @@ mod tests {
         assert_eq!(swept, 2);
         assert!(!stale1.exists() && !stale2.exists());
         assert!(keep_non_tmp.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn catalog_save_refuses_to_overwrite_existing_index_with_wrong_vmk() {
+        let tmp = std::env::temp_dir().join(format!(
+            "stronghold_catalog_wrong_vmk_guard_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mut rng = DeterministicCsprng::from_seed([0x63; 32]);
+        let vid = [0x51; 32];
+        let idx_blk = [0xA4; 16];
+        let vmk_good = Key32::from_bytes([0x19; 32]);
+        let vmk_wrong = Key32::from_bytes([0x91; 32]);
+
+        let mut cat = VaultCatalog::new();
+        let (note_a, durable_a) = cat
+            .put_item_with_source_delete_pending_durable(
+                &tmp,
+                &vid,
+                &idx_blk,
+                &vmk_good,
+                None,
+                ItemKind::Note,
+                "ProtectedAnchor".to_owned(),
+                "page0-auth".to_owned(),
+                vec!["b1".to_owned()],
+                "text/plain".to_owned(),
+                &vec![b'x'; 8_192],
+                false,
+                1_700_400_000,
+                &mut rng,
+            )
+            .unwrap();
+        assert!(durable_a);
+        let idx_path = block_path(&tmp, &idx_blk);
+        let disk_before = fs::read(&idx_path).unwrap();
+        assert!(disk_before.len() >= 2 * PAGE_BYTES);
+
+        // Wrong VMK (e.g. simulated torn key) MUST be rejected before touching the existing index `.blk`.
+        let rogue = VaultCatalog::new();
+        assert!(matches!(
+            rogue.save_to_disk(&tmp, &vid, &idx_blk, &vmk_wrong, &mut rng),
+            Err(StoreError::Crypto(_))
+        ));
+        assert!(matches!(
+            rogue.save_to_disk_durable(&tmp, &vid, &idx_blk, &vmk_wrong, &mut rng),
+            Err(StoreError::Crypto(_))
+        ));
+        assert!(matches!(
+            cat.put_item(
+                &tmp,
+                &vid,
+                &idx_blk,
+                &vmk_wrong,
+                None,
+                ItemKind::Note,
+                "MustReject".to_owned(),
+                String::new(),
+                vec![],
+                "text/plain".to_owned(),
+                b"never committed",
+                1_700_400_010,
+                &mut rng,
+            ),
+            Err(StoreError::Crypto(_))
+        ));
+        assert_eq!(fs::read(&idx_path).unwrap(), disk_before);
+
+        // Reload under genuine VMK succeeds with original item intact.
+        let mut loaded = VaultCatalog::load_from_disk(&tmp, &vid, &idx_blk, &vmk_good).unwrap();
+        assert_eq!(loaded.len(), 1);
+        let note_id = crate::hex_decode_16(&note_a.id).unwrap();
+        let (_, payload) = loaded
+            .read_item_payload(&tmp, &vid, &vmk_good, &note_id)
+            .unwrap();
+        assert_eq!(payload.len(), 8_192);
+
+        // Also verify batch `delete_item` returns `Ok(false)` (never `Err`) if a chunk shred fails
+        // AFTER the catalog deletion has already committed on disk.
+        let chunk_to_sabotage = loaded.items[0].chunk_blocks[0];
+        let sab_path = block_path(&tmp, &chunk_to_sabotage);
+        fs::remove_file(&sab_path).unwrap();
+        fs::create_dir_all(sab_path.join("non_empty")).unwrap();
+        let clean_shred = loaded
+            .delete_item(&tmp, &vid, &idx_blk, &vmk_good, &note_id, &mut rng)
+            .unwrap();
+        assert!(!clean_shred);
+        assert!(
+            VaultCatalog::load_from_disk(&tmp, &vid, &idx_blk, &vmk_good)
+                .unwrap()
+                .is_empty()
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn source_delete_pending_false_omitted_in_serialized_catalog_json() {
+        let tmp = std::env::temp_dir().join(format!(
+            "stronghold_catalog_compact_sdp_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mut rng = DeterministicCsprng::from_seed([0x64; 32]);
+        let vid = [0x52; 32];
+        let idx_blk = [0xA5; 16];
+        let vmk = Key32::from_bytes([0x2A; 32]);
+
+        let mut cat = VaultCatalog::new();
+        let false_item = cat
+            .put_item_with_source_delete_pending(
+                &tmp,
+                &vid,
+                &idx_blk,
+                &vmk,
+                None,
+                ItemKind::Note,
+                "DefaultCopyItem".to_owned(),
+                String::new(),
+                vec![],
+                "text/plain".to_owned(),
+                b"zero extra catalog bytes when flag is false",
+                false,
+                1_700_500_000,
+                &mut rng,
+            )
+            .unwrap();
+        assert!(!false_item.source_delete_pending);
+
+        let json_false_only = serde_json::to_string(&cat).unwrap();
+        assert!(
+            !json_false_only.contains("\"source_delete_pending\""),
+            "source_delete_pending=false must be omitted from serialized VaultCatalog JSON: {json_false_only}"
+        );
+
+        let true_item = cat
+            .put_item_with_source_delete_pending(
+                &tmp,
+                &vid,
+                &idx_blk,
+                &vmk,
+                None,
+                ItemKind::Document,
+                "PendingMoveItem.bin".to_owned(),
+                String::new(),
+                vec![],
+                "application/octet-stream".to_owned(),
+                b"pending source URI deletion",
+                true,
+                1_700_500_001,
+                &mut rng,
+            )
+            .unwrap();
+        assert!(true_item.source_delete_pending);
+
+        let json_mixed = serde_json::to_string(&cat).unwrap();
+        assert_eq!(
+            json_mixed.matches("\"source_delete_pending\":true").count(),
+            1
+        );
+        assert!(!json_mixed.contains("\"source_delete_pending\":false"));
+
+        let reloaded = VaultCatalog::load_from_disk(&tmp, &vid, &idx_blk, &vmk).unwrap();
+        let summaries = reloaded.search("", None);
+        assert_eq!(summaries.len(), 2);
+        let s_false = summaries.iter().find(|s| s.id == false_item.id).unwrap();
+        let s_true = summaries.iter().find(|s| s.id == true_item.id).unwrap();
+        assert!(!s_false.source_delete_pending);
+        assert_eq!(s_false.revision_tag, false_item.revision_tag);
+        assert!(s_true.source_delete_pending);
+        assert_eq!(s_true.revision_tag, true_item.revision_tag);
 
         let _ = fs::remove_dir_all(&tmp);
     }

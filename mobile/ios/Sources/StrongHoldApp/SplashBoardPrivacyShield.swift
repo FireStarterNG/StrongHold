@@ -22,6 +22,9 @@ public final class SplashBoardPrivacyShield: ObservableObject {
 
     private var observers: [NSObjectProtocol] = []
     private var idleTimer: Timer?
+    private var pickerGraceExpiryWorkItem: DispatchWorkItem?
+    private var pickerGraceActive: Bool = false
+    private var isBackgrounded: Bool = false
     private var documentPickerGraceUntil: Date = .distantPast
     private var isTransferActive: Bool = false
     private let onZeroizeTriggered: () -> Void
@@ -39,19 +42,51 @@ public final class SplashBoardPrivacyShield: ObservableObject {
 
     deinit {
         idleTimer?.invalidate()
+        pickerGraceExpiryWorkItem?.cancel()
         let center = NotificationCenter.default
         for obs in observers {
             center.removeObserver(obs)
         }
     }
 
-    public func beginDocumentPickerFlow() {
+    public func beginSystemFilePickerGrace() {
+        pickerGraceExpiryWorkItem?.cancel()
+        pickerGraceActive = true
         documentPickerGraceUntil = Date().addingTimeInterval(Self.documentPickerGraceSeconds)
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self = self else { return }
+                self.pickerGraceExpiryWorkItem = nil
+                if self.pickerGraceActive && Date() >= self.documentPickerGraceUntil {
+                    self.pickerGraceActive = false
+                    self.documentPickerGraceUntil = .distantPast
+                    if self.isBackgrounded {
+                        self.forceImmediateLockAndZeroize()
+                    }
+                }
+            }
+        }
+        pickerGraceExpiryWorkItem = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + Self.documentPickerGraceSeconds,
+            execute: work
+        )
+    }
+
+    public func endSystemFilePickerGrace() {
+        pickerGraceExpiryWorkItem?.cancel()
+        pickerGraceExpiryWorkItem = nil
+        pickerGraceActive = false
+        documentPickerGraceUntil = .distantPast
+        resetInactivityTimer()
+    }
+
+    public func beginDocumentPickerFlow() {
+        beginSystemFilePickerGrace()
     }
 
     public func endDocumentPickerFlow() {
-        documentPickerGraceUntil = .distantPast
-        resetInactivityTimer()
+        endSystemFilePickerGrace()
     }
 
     public func recordUserActivity() {
@@ -74,6 +109,9 @@ public final class SplashBoardPrivacyShield: ObservableObject {
     }
 
     public func forceImmediateLockAndZeroize() {
+        pickerGraceExpiryWorkItem?.cancel()
+        pickerGraceExpiryWorkItem = nil
+        pickerGraceActive = false
         documentPickerGraceUntil = .distantPast
         if isTransferActive {
             isTransferActive = false
@@ -81,8 +119,10 @@ public final class SplashBoardPrivacyShield: ObservableObject {
         }
         idleTimer?.invalidate()
         idleTimer = nil
-        stronghold_zeroize_now()
+        // Invoke `onZeroizeTriggered()` first so `StrongHoldViewModel.uiEpoch` increments
+        // BEFORE `stronghold_zeroize_now()` executes, followed by an idempotent native wipe.
         onZeroizeTriggered()
+        stronghold_zeroize_now()
     }
 
     private func registerLifecycleHooks() {
@@ -110,8 +150,16 @@ public final class SplashBoardPrivacyShield: ObservableObject {
                 queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.isCurtainRaised = false
-                    self?.resetInactivityTimer()
+                    guard let self = self else { return }
+                    let wasBackgrounded = self.isBackgrounded
+                    self.isBackgrounded = false
+                    if wasBackgrounded && self.pickerGraceActive && Date() >= self.documentPickerGraceUntil {
+                        self.forceImmediateLockAndZeroize()
+                        self.isCurtainRaised = false
+                        return
+                    }
+                    self.isCurtainRaised = false
+                    self.resetInactivityTimer()
                 }
             }
         )
@@ -123,11 +171,11 @@ public final class SplashBoardPrivacyShield: ObservableObject {
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                stronghold_zeroize_now()
                 MainActor.assumeIsolated {
                     self?.isCurtainRaised = true
                     self?.forceImmediateLockAndZeroize()
                 }
+                stronghold_zeroize_now()
             }
         )
 
@@ -140,9 +188,10 @@ public final class SplashBoardPrivacyShield: ObservableObject {
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self = self else { return }
+                    self.isBackgrounded = true
                     self.isCurtainRaised = true
                     self.onWillResignActiveScrub()
-                    if Date() >= self.documentPickerGraceUntil {
+                    if !self.pickerGraceActive || Date() >= self.documentPickerGraceUntil {
                         self.forceImmediateLockAndZeroize()
                     }
                 }
@@ -158,9 +207,9 @@ public final class SplashBoardPrivacyShield: ObservableObject {
             withTimeInterval: Self.inactivityTimeoutSeconds,
             repeats: false
         ) { [weak self] _ in
-            stronghold_zeroize_now()
             Task { @MainActor in
                 self?.forceImmediateLockAndZeroize()
+                stronghold_zeroize_now()
             }
         }
     }

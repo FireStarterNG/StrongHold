@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -42,9 +42,9 @@ x25519-dalek = { version = "3.0", default-features = false, features = [
 ] }
 zeroize = { version = "1.8", features = ["derive"] }
 
-stronghold-crypto = { path = "crates/stronghold-crypto", version = "0.2.4" }
-stronghold-store = { path = "crates/stronghold-store", version = "0.2.4" }
-stronghold-core = { path = "crates/stronghold-core", version = "0.2.4" }
+stronghold-crypto = { path = "crates/stronghold-crypto", version = "0.2.5" }
+stronghold-store = { path = "crates/stronghold-store", version = "0.2.5" }
+stronghold-core = { path = "crates/stronghold-core", version = "0.2.5" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

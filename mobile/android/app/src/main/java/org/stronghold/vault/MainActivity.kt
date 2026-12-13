@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.WindowManager
 import androidx.activity.compose.setContent
@@ -49,8 +50,9 @@ class MainActivity : FragmentActivity() {
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         viewModel.endSystemDocumentPickerFlow()
+        viewModel.consumePendingDocumentImportMoveRequested()
         if (uri != null) {
-            viewModel.importMediaFromUri(uri, VaultItemKind.PHOTO)
+            viewModel.importMediaFromUri(uri, VaultItemKind.PHOTO, capturedMoveRequested = false)
         }
     }
 
@@ -58,8 +60,9 @@ class MainActivity : FragmentActivity() {
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         viewModel.endSystemDocumentPickerFlow()
+        viewModel.consumePendingDocumentImportMoveRequested()
         if (uri != null) {
-            viewModel.importMediaFromUri(uri, VaultItemKind.DOCUMENT)
+            viewModel.importMediaFromUri(uri, VaultItemKind.DOCUMENT, capturedMoveRequested = false)
         }
     }
 
@@ -67,8 +70,13 @@ class MainActivity : FragmentActivity() {
         OpenDocumentWithWritePermission()
     ) { uri ->
         viewModel.endSystemDocumentPickerFlow()
+        val capturedMove = viewModel.consumePendingDocumentImportMoveRequested()
         if (uri != null) {
-            viewModel.importMediaFromUri(uri, VaultItemKind.DOCUMENT)
+            viewModel.importMediaFromUri(
+                uri = uri,
+                kind = VaultItemKind.DOCUMENT,
+                capturedMoveRequested = capturedMove
+            )
         }
     }
 
@@ -196,7 +204,7 @@ class MainActivity : FragmentActivity() {
                                     busy = state.busy,
                                     transferProgress = state.transferProgress,
                                     transferLabel = state.transferLabel,
-                                    transientMessage = state.transientMessage,
+                                    transientMessage = state.pendingLockNotice ?: state.transientMessage,
                                     errorMessage = state.errorMessage,
                                     onUnlockPassphrase = { pass ->
                                         viewModel.unlockWithPassphrase(pass)
@@ -214,12 +222,18 @@ class MainActivity : FragmentActivity() {
                                     onQuickDropPickFile = {
                                         viewModel.beginSystemDocumentPickerFlow()
                                         quickDropFileLauncher.launch(arrayOf("*/*"))
+                                    },
+                                    onDismissMessages = {
+                                        viewModel.dismissMessages()
                                     }
                                 )
                             }
                             else -> {
                                 VaultHomeScreen(
                                     state = state,
+                                    onUserInteraction = {
+                                        viewModel.recordUserInteraction()
+                                    },
                                     onLockNow = {
                                         viewModel.triggerManualLock()
                                     },
@@ -238,22 +252,42 @@ class MainActivity : FragmentActivity() {
                                     onCloseDetail = {
                                         viewModel.closeItemDetail()
                                     },
-                                    onSaveNote = { id, title, sub, tags, body ->
-                                        viewModel.saveNote(id, title, sub, tags, body)
+                                    onOpenNoteEditor = { summary, initialBody ->
+                                        viewModel.openNoteEditor(summary, initialBody)
                                     },
-                                    onSaveCredential = { id, title, tags, cred ->
-                                        viewModel.saveCredential(id, title, tags, cred)
+                                    onUpdateNoteDraft = { draft ->
+                                        viewModel.updateNoteEditorDraft(draft)
+                                    },
+                                    onDismissNoteEditor = {
+                                        viewModel.dismissNoteEditor()
+                                    },
+                                    onCommitNoteDraft = {
+                                        viewModel.commitNoteEditorDraft()
+                                    },
+                                    onOpenCredentialEditor = { summary, initialCred ->
+                                        viewModel.openCredentialEditor(summary, initialCred)
+                                    },
+                                    onUpdateCredentialDraft = { draft ->
+                                        viewModel.updateCredentialEditorDraft(draft)
+                                    },
+                                    onDismissCredentialEditor = {
+                                        viewModel.dismissCredentialEditor()
+                                    },
+                                    onCommitCredentialDraft = {
+                                        viewModel.commitCredentialEditorDraft()
                                     },
                                     onPickPhotoToImport = {
-                                        viewModel.beginSystemDocumentPickerFlow()
-                                        importPhotoLauncher.launch(arrayOf("image/*"))
+                                        viewModel.requestPhotoImport {
+                                            importPhotoLauncher.launch(arrayOf("image/*"))
+                                        }
                                     },
                                     onPickDocumentToImport = {
-                                        viewModel.beginSystemDocumentPickerFlow()
-                                        if (state.moveIntoVaultEnabled) {
-                                            importDocumentMoveLauncher.launch(arrayOf("*/*"))
-                                        } else {
-                                            importDocumentCopyLauncher.launch(arrayOf("*/*"))
+                                        viewModel.requestDocumentImport { moveRequested ->
+                                            if (moveRequested) {
+                                                importDocumentMoveLauncher.launch(arrayOf("*/*"))
+                                            } else {
+                                                importDocumentCopyLauncher.launch(arrayOf("*/*"))
+                                            }
                                         }
                                     },
                                     onDeleteItem = { id ->
@@ -314,6 +348,16 @@ class MainActivity : FragmentActivity() {
     override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
         viewModel.recordUserInteraction()
         return super.dispatchTouchEvent(ev)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        viewModel.recordUserInteraction()
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        viewModel.onActivityStarted()
     }
 
     override fun onStop() {

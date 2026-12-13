@@ -38,8 +38,8 @@ pub use base64::{b64_decode, b64_encode};
 pub use exif::strip_image_metadata_in_ram;
 pub use key_arena::{
     ArenaProtectedKey32, AtomicFallbackKeyArena, KEY_ARENA_BYTES, KEY_ARENA_SLOT_BYTES,
-    KEY_ARENA_SLOTS, KeyArenaProvider, active_key_arena, register_key_arena_provider,
-    wipe_active_key_arena,
+    KEY_ARENA_SLOTS, KeyArenaProvider, active_key_arena, begin_key_arena_wipe, end_key_arena_wipe,
+    register_key_arena_provider, wipe_active_key_arena, wipe_fallback_key_arena_signal_safe,
 };
 pub use shvault::{
     ExportedItemRecord, ShVaultArchive, create_shvault_archive, open_shvault_archive,
@@ -106,6 +106,9 @@ pub struct VaultStatus {
     pub duress_pending: bool,
     pub item_count: usize,
     pub quick_drop_available: bool,
+    /// True when the active `16 KiB` OS `KeyArena` pages are locked in RAM via `libc::mlock`.
+    #[serde(default)]
+    pub key_arena_mlocked: bool,
     /// Hex-encoded `BLAKE3` fingerprint of the active compartment's `ML-KEM-768 + X25519` public key (when unlocked).
     pub pq_kem_fingerprint_hex: Option<String>,
     /// Base64-encoded `1,216 B` `ML-KEM-768 + X25519` public key for receiving `.shvault` dead-drops (when unlocked).
@@ -192,6 +195,8 @@ struct DuressPendingRecord {
     decoy_live_blocks: Vec<[u8; 16]>,
     #[serde(with = "b64_bytes")]
     decoy_qdrop_pk_bytes: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    repair_decoy_index_paged: Vec<u8>,
 }
 
 /// Cold-boot recovered pending duress record held until native silicon deletion is confirmed via
@@ -631,6 +636,7 @@ impl StrongHoldEngine {
                 duress_pending,
                 item_count: sess.catalog.len(),
                 quick_drop_available,
+                key_arena_mlocked: false,
                 pq_kem_fingerprint_hex: fp_hex,
                 pq_kem_public_key_b64: pk_b64,
             })
@@ -641,6 +647,7 @@ impl StrongHoldEngine {
                 duress_pending,
                 item_count: 0,
                 quick_drop_available,
+                key_arena_mlocked: false,
                 pq_kem_fingerprint_hex: None,
                 pq_kem_public_key_b64: None,
             })
@@ -700,9 +707,19 @@ impl StrongHoldEngine {
 
         let mut corrupt_authenticated_blk: Option<[u8; 16]> = None;
         for blk_id in list_block_ids(&store_dir)? {
-            match try_read_duress_marker_block(&store_dir, &vid, &blk_id, &candidate_keys) {
-                DuressMarkerReadOutcome::NotMarker => {}
-                DuressMarkerReadOutcome::Recovered(rec) => {
+            match try_read_duress_marker_block_with_key(&store_dir, &vid, &blk_id, &candidate_keys)
+            {
+                (DuressMarkerReadOutcome::NotMarker, _) => {}
+                (DuressMarkerReadOutcome::Recovered(mut rec), matched_key_idx) => {
+                    if rec.version == DURESS_MARKER_V2 {
+                        rec.version = DURESS_MARKER_V3;
+                        if let Some(key_idx) = matched_key_idx
+                            && let Some(mk) = candidate_keys.get(key_idx)
+                        {
+                            let _ =
+                                write_duress_marker_block(&store_dir, &vid, &blk_id, mk, &rec, rng);
+                        }
+                    }
                     let alias_index = rec.primary_alias_index;
                     let op_id = rec.op_id;
                     self.pending_corrupt_duress_marker = None;
@@ -712,7 +729,7 @@ impl StrongHoldEngine {
                     });
                     return Ok(ColdBootMarkerOutcome::Recoverable { alias_index, op_id });
                 }
-                DuressMarkerReadOutcome::CorruptAuthenticated => {
+                (DuressMarkerReadOutcome::CorruptAuthenticated, _) => {
                     if corrupt_authenticated_blk.is_none() {
                         corrupt_authenticated_blk = Some(blk_id);
                     }
@@ -1278,29 +1295,44 @@ impl StrongHoldEngine {
             CompartmentRole::Decoy => {
                 // TWO-PHASE SILICON-FIRST DURESS PROTOCOL — PHASE 1:
                 // 1. On a FIRST duress (`!is_already_post_duress`), load Decoy catalog with never-abort
-                //    `VaultCatalog::new()` fallback so coercion duress NEVER fails; on an ALREADY-POST-DURESS
+                //    `VaultCatalog::new()` fallback (and pre-encrypted `4096 B` `repair_decoy_index_paged`
+                //    in the pending marker) so coercion duress NEVER fails; on an ALREADY-POST-DURESS
                 //    vault (`manifest.bin` already holds Decoy's Quick-Drop public key), fail closed on
-                //    `StoreError::Io` or `StoreError::CatalogCapacityExceeded` so Decoy's catalog is never
-                //    silently overwritten by a transient I/O or capacity fault.
+                //    EVERY `VaultCatalog::load_from_disk` error so Decoy's catalog and payload blocks are
+                //    never silently overwritten or shredded on corruption, bitflip, I/O, or capacity faults.
                 let mut payload = payload;
                 let vmk = Key32::from_bytes(payload.vmk);
                 let decoy_pq_kem = PqKemKeypair::from_seed(&payload.pq_kem_seed);
                 let is_already_post_duress = hdr
                     .quick_drop_public_key()
                     .is_ok_and(|pk| &pk == decoy_pq_kem.public_key());
-                let decoy_catalog = match VaultCatalog::load_from_disk(
+                let (decoy_catalog, repair_decoy_index_paged) = match VaultCatalog::load_from_disk(
                     &store_dir,
                     &vid,
                     &payload.index_block_id,
                     &vmk,
                 ) {
-                    Ok(cat) => cat,
-                    Err(err @ (StoreError::Io | StoreError::CatalogCapacityExceeded))
-                        if is_already_post_duress =>
-                    {
+                    Ok(cat) => (cat, Vec::new()),
+                    Err(err) if is_already_post_duress => {
+                        payload.vmk.zeroize();
                         return Err(CoreError::Store(err));
                     }
-                    Err(_) => VaultCatalog::new(),
+                    Err(_) => {
+                        let empty_cat = VaultCatalog::new();
+                        let idx_key = derive_subkey(&vmk, &vid, "catalog.index")?;
+                        let empty_json = Zeroizing::new(
+                            serde_json::to_vec(&empty_cat)
+                                .map_err(|_| StoreError::CorruptFormat("catalog_json_encode"))?,
+                        );
+                        let paged = encode_pages(
+                            &idx_key,
+                            &vid,
+                            &payload.index_block_id,
+                            &empty_json,
+                            rng,
+                        )?;
+                        (empty_cat, paged)
+                    }
                 };
                 let decoy_catalog_blocks = decoy_catalog.live_block_set(payload.index_block_id);
                 let decoy_qdrop_pk_bytes = decoy_pq_kem.public_key().to_bytes()?.to_vec();
@@ -1369,6 +1401,7 @@ impl StrongHoldEngine {
                     decoy_index_block_id: payload.index_block_id,
                     decoy_live_blocks,
                     decoy_qdrop_pk_bytes,
+                    repair_decoy_index_paged,
                 };
                 let mut marker_written = write_duress_marker_block(
                     &store_dir,
@@ -1528,8 +1561,8 @@ impl StrongHoldEngine {
 
             // On a first duress (`!is_already_post_duress`), synthesize and persist a fresh empty
             // Decoy catalog if Decoy's index block was damaged so coercion duress NEVER aborts.
-            // On an already-post-duress vault, propagate `StoreError::Io` and
-            // `StoreError::CatalogCapacityExceeded` without overwriting Decoy's catalog!
+            // On an already-post-duress vault, propagate EVERY load error fail-closed without
+            // overwriting Decoy's catalog or shredding Decoy blocks!
             let (mut catalog, need_repair_save) = match VaultCatalog::load_from_disk(
                 &store_dir,
                 &pending.vault_id,
@@ -1537,14 +1570,13 @@ impl StrongHoldEngine {
                 &vmk,
             ) {
                 Ok(cat) => (cat, false),
-                Err(err @ (StoreError::Io | StoreError::CatalogCapacityExceeded))
-                    if is_already_post_duress =>
-                {
+                Err(err) if is_already_post_duress => {
                     return Err(CoreError::Store(err));
                 }
                 Err(_) => (VaultCatalog::new(), true),
             };
             if need_repair_save {
+                let _ = fs::remove_file(block_path(&store_dir, &pending.payload.index_block_id));
                 catalog.save_to_disk(
                     &store_dir,
                     &pending.vault_id,
@@ -1552,6 +1584,11 @@ impl StrongHoldEngine {
                     &vmk,
                     rng,
                 )?;
+                pending
+                    .record_for_recovery
+                    .repair_decoy_index_paged
+                    .zeroize();
+                pending.record_for_recovery.repair_decoy_index_paged.clear();
             }
 
             // Sweep any pending Quick-Drop blocks encrypted to Decoy's ML-KEM-768+X25519 key,
@@ -1626,6 +1663,13 @@ impl StrongHoldEngine {
             }
             let raw = fs::read(&mpath).map_err(|_| StoreError::Io)?;
             let mut hdr = ManifestHeader::from_bytes(&raw)?;
+
+            if !recovery.record.repair_decoy_index_paged.is_empty() {
+                write_synced(
+                    &block_path(&store_dir, &recovery.record.decoy_index_block_id),
+                    &recovery.record.repair_decoy_index_paged,
+                )?;
+            }
 
             let primary_slot = usize::from(recovery.record.primary_slot_index);
             if let Ok(decoy_pk) = PqKemPublicKey::from_bytes(&recovery.record.decoy_qdrop_pk_bytes)
@@ -1757,6 +1801,36 @@ impl StrongHoldEngine {
         raw_payload: &[u8],
         source_delete_pending: bool,
     ) -> Result<ItemSummary, CoreError> {
+        self.put_item_with_options_durable(
+            existing_id_hex,
+            kind,
+            title,
+            subtitle,
+            tags,
+            mime_type,
+            raw_payload,
+            source_delete_pending,
+        )
+        .map(|(summary, _)| summary)
+    }
+
+    /// Variant of [`Self::put_item_with_options`] also returning whether the catalog commit's
+    /// post-rename parent-directory `sync_all()` succeeded (`catalog_durable`).
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if locked, ID is malformed, or encryption/I/O fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_item_with_options_durable(
+        &mut self,
+        existing_id_hex: Option<&str>,
+        kind: ItemKind,
+        title: String,
+        subtitle: String,
+        tags: Vec<String>,
+        mime_type: String,
+        raw_payload: &[u8],
+        source_delete_pending: bool,
+    ) -> Result<(ItemSummary, bool), CoreError> {
         let store_dir = self.store_dir()?;
         let sess = self.session.as_mut().ok_or(CoreError::VaultLocked)?;
         let vmk = sess.vmk.unmask_or_err()?;
@@ -1774,7 +1848,7 @@ impl StrongHoldEngine {
         });
 
         let mut rng = OsCsprng;
-        let summary = sess.catalog.put_item_with_source_delete_pending(
+        let (summary, catalog_durable) = sess.catalog.put_item_with_source_delete_pending_durable(
             &store_dir,
             &sess.vault_id,
             &sess.index_block_id,
@@ -1790,7 +1864,7 @@ impl StrongHoldEngine {
             unix_now(),
             &mut rng,
         )?;
-        Ok(summary)
+        Ok((summary, catalog_durable))
     }
 
     /// Updates `source_delete_pending` on an existing item in the active unlocked compartment.
@@ -1836,29 +1910,31 @@ impl StrongHoldEngine {
             .read_item_payload(&store_dir, &sess.vault_id, &vmk, &id)?)
     }
 
-    /// Cryptographically shreds and deletes an item from the active compartment.
+    /// Cryptographically shreds and deletes an item from the active compartment, returning
+    /// `Ok(true)` if all payload chunk blocks shredded cleanly after catalog deletion committed.
     ///
     /// # Errors
-    /// Returns [`CoreError`] if locked or item is missing.
-    pub fn delete_item(&mut self, item_id_hex: &str) -> Result<(), CoreError> {
+    /// Returns [`CoreError`] if locked, item is missing, or catalog persistence fails.
+    pub fn delete_item(&mut self, item_id_hex: &str) -> Result<bool, CoreError> {
         let store_dir = self.store_dir()?;
         let sess = self.session.as_mut().ok_or(CoreError::VaultLocked)?;
         let vmk = sess.vmk.unmask_or_err()?;
         let id = hex_decode_16(item_id_hex).ok_or(CoreError::InvalidInput("item_id_hex"))?;
         let mut rng = OsCsprng;
-        sess.catalog.delete_item(
+        Ok(sess.catalog.delete_item(
             &store_dir,
             &sess.vault_id,
             &sess.index_block_id,
             &vmk,
             &id,
             &mut rng,
-        )?;
-        Ok(())
+        )?)
     }
 
     /// Atomically deletes and shreds `item_id_hex` ONLY if its deterministic `revision_tag` still
     /// matches `expected_revision_tag`, protecting Move Out against concurrent modifications.
+    ///
+    /// Returns `Ok(true)` if all payload chunk blocks shredded cleanly after catalog deletion committed.
     ///
     /// # Errors
     /// Returns `CoreError::InvalidInput("item_not_found")` if absent or
@@ -1867,7 +1943,7 @@ impl StrongHoldEngine {
         &mut self,
         item_id_hex: &str,
         expected_revision_tag: &str,
-    ) -> Result<(), CoreError> {
+    ) -> Result<bool, CoreError> {
         let store_dir = self.store_dir()?;
         let sess = self.session.as_mut().ok_or(CoreError::VaultLocked)?;
         let vmk = sess.vmk.unmask_or_err()?;
@@ -1884,15 +1960,14 @@ impl StrongHoldEngine {
             return Err(CoreError::InvalidInput("item_revision_changed"));
         }
         let mut rng = OsCsprng;
-        sess.catalog.delete_item(
+        Ok(sess.catalog.delete_item(
             &store_dir,
             &sess.vault_id,
             &sess.index_block_id,
             &vmk,
             &id,
             &mut rng,
-        )?;
-        Ok(())
+        )?)
     }
 
     /// Begins a constant-RAM (`4 MiB`-chunked, up to `2 GiB`) encrypted upload stream into the
@@ -2176,11 +2251,24 @@ impl StrongHoldEngine {
     ///
     /// # Errors
     /// Returns [`CoreError`] (shredding all uncommitted `.blk` chunks on failure).
-    #[allow(clippy::too_many_lines)]
     pub fn stream_finish_with_digest(
         &mut self,
         stream_id_hex: &str,
     ) -> Result<(Option<ItemSummary>, String), CoreError> {
+        self.stream_finish_with_digest_and_durability(stream_id_hex)
+            .map(|(item, digest, _)| (item, digest))
+    }
+
+    /// Variant of [`Self::stream_finish_with_digest`] also reporting `Some(catalog_durable)` for
+    /// unlocked vault commits (or `None` for locked Quick-Drop commits).
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] (shredding all uncommitted `.blk` chunks on failure).
+    #[allow(clippy::too_many_lines)]
+    pub fn stream_finish_with_digest_and_durability(
+        &mut self,
+        stream_id_hex: &str,
+    ) -> Result<(Option<ItemSummary>, String, Option<bool>), CoreError> {
         let sid = hex_decode_16(stream_id_hex).ok_or(CoreError::InvalidInput("stream_id_hex"))?;
         let mut stream = self
             .active_streams
@@ -2288,7 +2376,7 @@ impl StrongHoldEngine {
                 };
                 match sess
                     .catalog
-                    .commit_prewritten_item_with_source_delete_pending(
+                    .commit_prewritten_item_with_source_delete_pending_durable(
                         &stream.store_dir,
                         &sess.vault_id,
                         &sess.index_block_id,
@@ -2307,9 +2395,9 @@ impl StrongHoldEngine {
                         stream.created_at_unix,
                         &mut rng,
                     ) {
-                    Ok(summary) => {
+                    Ok((summary, catalog_durable)) => {
                         stream.zeroize();
-                        Ok((Some(summary), stream_blake3_hex))
+                        Ok((Some(summary), stream_blake3_hex, Some(catalog_durable)))
                     }
                     Err(err) => {
                         abort_and_shred_stream(stream);
@@ -2344,7 +2432,7 @@ impl StrongHoldEngine {
                 ) {
                     Ok(_) => {
                         stream.zeroize();
-                        Ok((None, stream_blake3_hex))
+                        Ok((None, stream_blake3_hex, None))
                     }
                     Err(err) => {
                         abort_and_shred_stream(stream);
@@ -3095,30 +3183,47 @@ pub(crate) fn write_duress_marker_block_legacy_v2(
     Ok(())
 }
 
-fn try_read_duress_marker_block(
+#[cfg(test)]
+pub(crate) fn try_read_duress_marker_block(
     store_dir: &Path,
     vault_id: &[u8; 32],
     block_id: &[u8; 16],
     candidate_keys: &[Key32],
 ) -> DuressMarkerReadOutcome {
-    let Ok(mut f) = File::open(block_path(store_dir, block_id)) else {
-        return DuressMarkerReadOutcome::NotMarker;
+    try_read_duress_marker_block_with_key(store_dir, vault_id, block_id, candidate_keys).0
+}
+
+fn try_read_duress_marker_block_with_key(
+    store_dir: &Path,
+    vault_id: &[u8; 32],
+    block_id: &[u8; 16],
+    candidate_keys: &[Key32],
+) -> (DuressMarkerReadOutcome, Option<usize>) {
+    let mut f = match File::open(block_path(store_dir, block_id)) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (DuressMarkerReadOutcome::NotMarker, None);
+        }
+        Err(_) => return (DuressMarkerReadOutcome::CorruptAuthenticated, None),
     };
     let Ok(file_len) = f.metadata().map(|m| m.len()) else {
-        return DuressMarkerReadOutcome::NotMarker;
+        return (DuressMarkerReadOutcome::CorruptAuthenticated, None);
     };
+    if file_len == 0 {
+        return (DuressMarkerReadOutcome::NotMarker, None);
+    }
     if file_len < (PAGE_BYTES as u64) {
-        return DuressMarkerReadOutcome::NotMarker;
+        return (DuressMarkerReadOutcome::CorruptAuthenticated, None);
     }
     let mut first_page = [0u8; PAGE_BYTES];
     if f.read_exact(&mut first_page).is_err() {
-        return DuressMarkerReadOutcome::NotMarker;
+        return (DuressMarkerReadOutcome::CorruptAuthenticated, None);
     }
 
     // 1. O(1) v3 1-page self-authenticating header probe (`duress.marker.hdr.v3`, `total_pages = 1`).
     //    If page 0 authenticates under `hdr_key`, ANY truncation (even to 4096 B on a 16+-page
     //    marker), unaligned tail, corrupt body page, or header/body mismatch fails closed!
-    for marker_key in candidate_keys {
+    for (key_idx, marker_key) in candidate_keys.iter().enumerate() {
         let Ok(hdr_key) = derive_duress_marker_hdr_v3_key(marker_key, vault_id) else {
             continue;
         };
@@ -3126,13 +3231,13 @@ fn try_read_duress_marker_block(
             continue;
         };
         let Ok(hdr) = serde_json::from_slice::<DuressMarkerHeaderV3>(&hdr_plain) else {
-            return DuressMarkerReadOutcome::CorruptAuthenticated;
+            return (DuressMarkerReadOutcome::CorruptAuthenticated, None);
         };
         let Some(expected_len) = u64::from(hdr.body_pages)
             .checked_add(1)
             .and_then(|pages| pages.checked_mul(PAGE_BYTES as u64))
         else {
-            return DuressMarkerReadOutcome::CorruptAuthenticated;
+            return (DuressMarkerReadOutcome::CorruptAuthenticated, None);
         };
         if hdr.version != DURESS_MARKER_V3
             || hdr.primary_slot_index > 1
@@ -3141,77 +3246,86 @@ fn try_read_duress_marker_block(
             || file_len != expected_len
             || file_len > (MAX_DURESS_MARKER_BYTES as u64)
         {
-            return DuressMarkerReadOutcome::CorruptAuthenticated;
+            return (DuressMarkerReadOutcome::CorruptAuthenticated, None);
         }
         let Ok(body_len) = usize::try_from(file_len - (PAGE_BYTES as u64)) else {
-            return DuressMarkerReadOutcome::CorruptAuthenticated;
+            return (DuressMarkerReadOutcome::CorruptAuthenticated, None);
         };
         let mut body_disk = vec![0u8; body_len];
         if f.read_exact(&mut body_disk).is_err() {
-            return DuressMarkerReadOutcome::CorruptAuthenticated;
+            return (DuressMarkerReadOutcome::CorruptAuthenticated, None);
         }
         let Ok(body_plain) = decode_pages(marker_key, vault_id, block_id, &body_disk) else {
-            return DuressMarkerReadOutcome::CorruptAuthenticated;
+            return (DuressMarkerReadOutcome::CorruptAuthenticated, None);
         };
         let Ok(rec) = serde_json::from_slice::<DuressPendingRecord>(&body_plain) else {
-            return DuressMarkerReadOutcome::CorruptAuthenticated;
+            return (DuressMarkerReadOutcome::CorruptAuthenticated, None);
         };
         if rec.version != DURESS_MARKER_V3
             || rec.op_id != hdr.op_id
             || rec.primary_slot_index != hdr.primary_slot_index
             || rec.primary_alias_index != hdr.primary_alias_index
             || rec.decoy_index_block_id != hdr.decoy_index_block_id
+            || (!rec.repair_decoy_index_paged.is_empty()
+                && rec.repair_decoy_index_paged.len() != PAGE_BYTES)
         {
-            return DuressMarkerReadOutcome::CorruptAuthenticated;
+            return (DuressMarkerReadOutcome::CorruptAuthenticated, None);
         }
-        return DuressMarkerReadOutcome::Recovered(rec);
+        return (DuressMarkerReadOutcome::Recovered(rec), Some(key_idx));
     }
 
     // 2. Legacy v2 fallback probe (`v0.2.1`..`v0.2.3` markers without a separate header page).
     let max_marker_bytes = MAX_DURESS_MARKER_BYTES as u64;
     if file_len > max_marker_bytes {
-        return DuressMarkerReadOutcome::NotMarker;
+        return (DuressMarkerReadOutcome::NotMarker, None);
     }
     let Ok(min_pages) = u32::try_from(file_len.div_ceil(PAGE_BYTES as u64)) else {
-        return DuressMarkerReadOutcome::NotMarker;
+        return (DuressMarkerReadOutcome::NotMarker, None);
     };
     let max_probe_pages = min_pages.max(8);
-    let mut matched: Option<(&Key32, u32)> = None;
+    let mut matched: Option<(usize, &Key32, u32)> = None;
     'probe: for cand_pages in min_pages..=max_probe_pages {
-        for key in candidate_keys {
+        for (key_idx, key) in candidate_keys.iter().enumerate() {
             if verify_first_page_only(key, vault_id, block_id, &first_page, cand_pages).is_ok() {
-                matched = Some((key, cand_pages));
+                matched = Some((key_idx, key, cand_pages));
                 break 'probe;
             }
         }
     }
-    let Some((matched_key, authed_total_pages)) = matched else {
-        return DuressMarkerReadOutcome::NotMarker;
+    let Some((matched_key_idx, matched_key, authed_total_pages)) = matched else {
+        return (DuressMarkerReadOutcome::NotMarker, None);
     };
 
     if authed_total_pages != min_pages || !file_len.is_multiple_of(PAGE_BYTES as u64) {
-        return DuressMarkerReadOutcome::CorruptAuthenticated;
+        return (DuressMarkerReadOutcome::CorruptAuthenticated, None);
     }
     let Ok(full_len) = usize::try_from(file_len) else {
-        return DuressMarkerReadOutcome::CorruptAuthenticated;
+        return (DuressMarkerReadOutcome::CorruptAuthenticated, None);
     };
     let mut disk = vec![0u8; full_len];
     disk[..PAGE_BYTES].copy_from_slice(&first_page);
     if full_len > PAGE_BYTES && f.read_exact(&mut disk[PAGE_BYTES..]).is_err() {
-        return DuressMarkerReadOutcome::CorruptAuthenticated;
+        return (DuressMarkerReadOutcome::CorruptAuthenticated, None);
     }
 
     let Ok(plain) = decode_pages(matched_key, vault_id, block_id, &disk) else {
-        return DuressMarkerReadOutcome::CorruptAuthenticated;
+        return (DuressMarkerReadOutcome::CorruptAuthenticated, None);
     };
     let Ok(rec) = serde_json::from_slice::<DuressPendingRecord>(&plain) else {
-        return DuressMarkerReadOutcome::CorruptAuthenticated;
+        return (DuressMarkerReadOutcome::CorruptAuthenticated, None);
     };
-    if rec.version != DURESS_MARKER_V2 || rec.primary_slot_index > 1 || rec.primary_alias_index > 1
+    if rec.version != DURESS_MARKER_V2
+        || rec.primary_slot_index > 1
+        || rec.primary_alias_index > 1
+        || (!rec.repair_decoy_index_paged.is_empty()
+            && rec.repair_decoy_index_paged.len() != PAGE_BYTES)
     {
-        return DuressMarkerReadOutcome::CorruptAuthenticated;
+        return (DuressMarkerReadOutcome::CorruptAuthenticated, None);
     }
-    DuressMarkerReadOutcome::Recovered(rec)
+    (
+        DuressMarkerReadOutcome::Recovered(rec),
+        Some(matched_key_idx),
+    )
 }
 
 fn write_chaff_blocks(

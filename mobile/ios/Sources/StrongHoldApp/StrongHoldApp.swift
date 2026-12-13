@@ -58,6 +58,9 @@ private struct StrongHoldRootContainer: View {
                     .zIndex(999)
             }
         }
+        .onAppear {
+            viewModel.attachPrivacyShield(privacyShield)
+        }
         .onChange(of: viewModel.isTransferOrVerifyActive) { _, active in
             privacyShield.setTransferActive(active)
         }

@@ -3,15 +3,16 @@
 
 #[cfg(unix)]
 mod unix_impl {
+    use core::cell::UnsafeCell;
     use core::sync::atomic::{
-        AtomicBool, AtomicI64, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering,
-        compiler_fence,
+        AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering, compiler_fence,
     };
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock, PoisonError};
 
     use stronghold_core::{
-        KEY_ARENA_BYTES, KEY_ARENA_SLOT_BYTES, KEY_ARENA_SLOTS, KeyArenaProvider,
-        register_key_arena_provider, wipe_active_key_arena,
+        KEY_ARENA_BYTES, KEY_ARENA_SLOT_BYTES, KEY_ARENA_SLOTS, KeyArenaProvider, active_key_arena,
+        begin_key_arena_wipe, end_key_arena_wipe, register_key_arena_provider,
+        wipe_active_key_arena, wipe_fallback_key_arena_signal_safe,
     };
 
     const BITMAP_WORDS: usize = KEY_ARENA_SLOTS / 64;
@@ -24,14 +25,34 @@ mod unix_impl {
 
     type ArenaArray = [AtomicU8; KEY_ARENA_BYTES];
 
+    struct PrevSigActionCell(UnsafeCell<libc::sigaction>);
+
+    #[allow(unsafe_code)]
+    impl PrevSigActionCell {
+        const fn zeroed() -> Self {
+            // SAFETY: `libc::sigaction` is a plain C POD structure valid when all-zero initialized.
+            Self(UnsafeCell::new(unsafe { core::mem::zeroed() }))
+        }
+    }
+
+    #[allow(unsafe_code)]
+    // SAFETY: Writers serialize on `INSTALL_LOCK` and write strictly into the inactive buffer of
+    // the 2-slot double buffer per signal before publishing `ACTIVE_PREV_SLOT[idx]` with `SeqCst`;
+    // `fatal_signal_handler` only reads the published slot by value with `SeqCst` (`0` mutexes).
+    unsafe impl Sync for PrevSigActionCell {}
+
     static ARENA_PTR: AtomicPtr<ArenaArray> = AtomicPtr::new(core::ptr::null_mut());
     static ARENA_MLOCKED: AtomicBool = AtomicBool::new(false);
     static ARENA_DONTDUMP: AtomicBool = AtomicBool::new(false);
     static INIT_ONCE: OnceLock<bool> = OnceLock::new();
+    static INSTALL_LOCK: Mutex<()> = Mutex::new(());
 
-    static PREV_HANDLER: [AtomicUsize; SIGNAL_SLOTS] =
+    /// Double-buffered previous `libc::sigaction` per signal (`ACTIVE_PREV_SLOT`: `0` = unset,
+    /// `1` = buffer `0`, `2` = buffer `1`).
+    static PREV_SIGACTIONS: [[PrevSigActionCell; 2]; SIGNAL_SLOTS] =
+        [const { [PrevSigActionCell::zeroed(), PrevSigActionCell::zeroed()] }; SIGNAL_SLOTS];
+    static ACTIVE_PREV_SLOT: [AtomicUsize; SIGNAL_SLOTS] =
         [const { AtomicUsize::new(0) }; SIGNAL_SLOTS];
-    static PREV_FLAGS: [AtomicI64; SIGNAL_SLOTS] = [const { AtomicI64::new(0) }; SIGNAL_SLOTS];
     static IN_SIGNAL_HANDLER: [AtomicBool; SIGNAL_SLOTS] =
         [const { AtomicBool::new(false) }; SIGNAL_SLOTS];
 
@@ -148,9 +169,11 @@ mod unix_impl {
         }
     }
 
-    /// Async-signal-safe wipe of all `16,384` `AtomicU8` bytes inside the `mmap` `KeyArena`.
+    /// Async-signal-safe wipe of all `16,384` `AtomicU8` bytes inside the `mmap` `KeyArena`
+    /// and fallback `KeyArena`, guarded by the `WIPE_GENERATION` / `WIPES_IN_PROGRESS` seqlock.
     #[allow(unsafe_code)]
     pub fn wipe_mmap_arena_signal_safe() {
+        begin_key_arena_wipe();
         let ptr = ARENA_PTR.load(Ordering::SeqCst);
         if !ptr.is_null() {
             // SAFETY: `ptr` points to the process-lifetime `16,384 B` `[AtomicU8; 16384]` mapping.
@@ -159,7 +182,9 @@ mod unix_impl {
                 cell.store(0, Ordering::SeqCst);
             }
         }
+        wipe_fallback_key_arena_signal_safe();
         compiler_fence(Ordering::SeqCst);
+        end_key_arena_wipe();
     }
 
     #[allow(unsafe_code)]
@@ -203,55 +228,104 @@ mod unix_impl {
             return;
         }
 
-        let prev_fn = PREV_HANDLER[idx].load(Ordering::SeqCst);
-        let prev_flags = PREV_FLAGS[idx].load(Ordering::SeqCst);
-        let self_fn = fatal_signal_handler as *const () as usize;
+        let slot_state = ACTIVE_PREV_SLOT[idx].load(Ordering::SeqCst);
+        let self_fn = fatal_signal_handler as *const () as libc::sighandler_t;
 
-        if prev_fn != libc::SIG_DFL && prev_fn != libc::SIG_IGN && prev_fn != self_fn {
-            if (prev_flags & i64::from(libc::SA_SIGINFO)) != 0 {
-                type SigInfoFn =
-                    unsafe extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void);
-                // SAFETY: `prev_fn` was recorded from an installed `SA_SIGINFO` `sigaction`.
-                let chained: SigInfoFn = unsafe { core::mem::transmute(prev_fn) };
-                // SAFETY: Forwards exact `(sig, info, ucontext)` tuple to the previous handler.
-                unsafe { chained(sig, info, ucontext) };
-            } else {
-                type SigHandlerFn = unsafe extern "C" fn(libc::c_int);
-                // SAFETY: `prev_fn` was recorded from an installed non-`SA_SIGINFO` `sa_handler`.
-                let chained: SigHandlerFn = unsafe { core::mem::transmute(prev_fn) };
-                // SAFETY: Forwards `sig` to the previous handler.
-                unsafe { chained(sig) };
+        if slot_state == 1 || slot_state == 2 {
+            // SAFETY: `slot_state - 1` selects the immutable published snapshot in `PREV_SIGACTIONS[idx]`.
+            let prev = unsafe { *PREV_SIGACTIONS[idx][slot_state - 1].0.get() };
+            let prev_fn = prev.sa_sigaction;
+
+            if prev_fn == libc::SIG_IGN {
+                // Honor `SIG_IGN`: neither invoke `SIG_IGN` as a function pointer nor reset to `SIG_DFL`.
+                IN_SIGNAL_HANDLER[idx].store(false, Ordering::SeqCst);
+                return;
             }
-            IN_SIGNAL_HANDLER[idx].store(false, Ordering::SeqCst);
-        } else {
-            // SAFETY: No previous handler was installed; restore `SIG_DFL` and re-raise.
-            unsafe { restore_default_and_reraise(sig) };
-            IN_SIGNAL_HANDLER[idx].store(false, Ordering::SeqCst);
+
+            if prev_fn != libc::SIG_DFL && prev_fn != self_fn {
+                // Forward the previous action's `sa_mask` across chained handler execution.
+                // SAFETY: Zeroed `sigset_t` populated by async-signal-safe `pthread_sigmask`.
+                let mut saved_mask: libc::sigset_t = unsafe { core::mem::zeroed() };
+                // SAFETY: `pthread_sigmask` is POSIX async-signal-safe.
+                let mask_applied = unsafe {
+                    libc::pthread_sigmask(
+                        libc::SIG_BLOCK,
+                        &raw const prev.sa_mask,
+                        &raw mut saved_mask,
+                    )
+                } == 0;
+
+                if (prev.sa_flags & libc::SA_SIGINFO) != 0 {
+                    type SigInfoFn =
+                        unsafe extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void);
+                    // SAFETY: `prev_fn` was recorded from an installed `SA_SIGINFO` `sigaction`.
+                    let chained: SigInfoFn = unsafe { core::mem::transmute(prev_fn) };
+                    // SAFETY: Forwards exact `(sig, info, ucontext)` tuple to the previous handler.
+                    unsafe { chained(sig, info, ucontext) };
+                } else {
+                    type SigHandlerFn = unsafe extern "C" fn(libc::c_int);
+                    // SAFETY: `prev_fn` was recorded from an installed non-`SA_SIGINFO` `sa_handler`.
+                    let chained: SigHandlerFn = unsafe { core::mem::transmute(prev_fn) };
+                    // SAFETY: Forwards `sig` to the previous handler.
+                    unsafe { chained(sig) };
+                }
+
+                if mask_applied {
+                    // SAFETY: Restores the signal mask saved prior to chaining `prev`.
+                    let _ = unsafe {
+                        libc::pthread_sigmask(
+                            libc::SIG_SETMASK,
+                            &raw const saved_mask,
+                            core::ptr::null_mut(),
+                        )
+                    };
+                }
+                IN_SIGNAL_HANDLER[idx].store(false, Ordering::SeqCst);
+                return;
+            }
         }
+
+        // SAFETY: No previous custom/ignored handler was installed; restore `SIG_DFL` and re-raise.
+        unsafe { restore_default_and_reraise(sig) };
+        IN_SIGNAL_HANDLER[idx].store(false, Ordering::SeqCst);
     }
 
     #[allow(unsafe_code)]
     fn install_fatal_signal_handlers() {
+        let _guard = INSTALL_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let signals = [libc::SIGSEGV, libc::SIGBUS, libc::SIGABRT];
         let self_addr = fatal_signal_handler as *const () as libc::sighandler_t;
 
         for (idx, &sig) in signals.iter().enumerate() {
-            // Pre-populate `PREV_HANDLER`/`PREV_FLAGS` atomically before installing `act` so a
+            let cur_state = ACTIVE_PREV_SLOT[idx].load(Ordering::SeqCst);
+            let mut next_buf = usize::from(cur_state == 1);
+
+            // Pre-populate `PREV_SIGACTIONS` atomically before installing `act` so a
             // concurrent signal on another thread never observes uninitialized chaining state.
             // SAFETY: Zeroed `sigaction` populated by `libc::sigaction(sig, NULL, &mut queried)`.
             let mut queried: libc::sigaction = unsafe { core::mem::zeroed() };
             // SAFETY: Query-only `sigaction` call (`act == NULL`).
-            if unsafe { libc::sigaction(sig, core::ptr::null(), &raw mut queried) } == 0
-                && queried.sa_sigaction != self_addr
-            {
-                PREV_HANDLER[idx].store(queried.sa_sigaction, Ordering::SeqCst);
-                PREV_FLAGS[idx].store(i64::from(queried.sa_flags), Ordering::SeqCst);
+            let queried_ok = unsafe { libc::sigaction(sig, core::ptr::null(), &raw mut queried) }
+                == 0
+                && queried.sa_sigaction != self_addr;
+            if queried_ok {
+                // SAFETY: `next_buf` is the inactive buffer while `_guard` serializes installers.
+                unsafe { *PREV_SIGACTIONS[idx][next_buf].0.get() = queried };
+                ACTIVE_PREV_SLOT[idx].store(next_buf + 1, Ordering::SeqCst);
+                next_buf = 1 - next_buf;
             }
 
             // SAFETY: Zeroed `sigaction` with `sigemptyset(&mut act.sa_mask)`.
             let mut act: libc::sigaction = unsafe { core::mem::zeroed() };
-            // SAFETY: Initializes `act.sa_mask`.
-            let _ = unsafe { libc::sigemptyset(&raw mut act.sa_mask) };
+            if queried_ok
+                && queried.sa_sigaction != libc::SIG_DFL
+                && queried.sa_sigaction != libc::SIG_IGN
+            {
+                act.sa_mask = queried.sa_mask;
+            } else {
+                // SAFETY: Initializes `act.sa_mask`.
+                let _ = unsafe { libc::sigemptyset(&raw mut act.sa_mask) };
+            }
             act.sa_sigaction = self_addr;
             act.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
 
@@ -261,14 +335,16 @@ mod unix_impl {
             if unsafe { libc::sigaction(sig, &raw const act, &raw mut actual_prev) } == 0
                 && actual_prev.sa_sigaction != self_addr
             {
-                PREV_HANDLER[idx].store(actual_prev.sa_sigaction, Ordering::SeqCst);
-                PREV_FLAGS[idx].store(i64::from(actual_prev.sa_flags), Ordering::SeqCst);
+                // SAFETY: `next_buf` is currently inactive while `_guard` serializes installers.
+                unsafe { *PREV_SIGACTIONS[idx][next_buf].0.get() = actual_prev };
+                ACTIVE_PREV_SLOT[idx].store(next_buf + 1, Ordering::SeqCst);
             }
         }
     }
 
     /// Initializes the `16 KiB` `mmap` `KeyArena`, applies best-effort `mlock` + `MADV_DONTDUMP`,
-    /// registers the arena with `stronghold-core`, and installs async-signal-safe fatal-signal hooks.
+    /// registers the arena with `stronghold-core`, and installs async-signal-safe fatal-signal hooks
+    /// (even if `mmap` fails and falls back to `FALLBACK_KEY_ARENA`).
     #[allow(unsafe_code)]
     pub fn ensure_initialized() -> bool {
         *INIT_ONCE.get_or_init(|| {
@@ -284,6 +360,9 @@ mod unix_impl {
                 )
             };
             if raw == libc::MAP_FAILED || raw.is_null() {
+                ARENA_MLOCKED.store(false, Ordering::Release);
+                ARENA_DONTDUMP.store(false, Ordering::Release);
+                install_fatal_signal_handlers();
                 return false;
             }
 
@@ -316,7 +395,6 @@ mod unix_impl {
     /// Atomically zeroes all `16,384` bytes in the `mmap` `KeyArena` (and fallback arena).
     pub fn wipe_all_key_arena_slots() {
         let _ = ensure_initialized();
-        wipe_mmap_arena_signal_safe();
         wipe_active_key_arena();
     }
 
@@ -334,22 +412,23 @@ mod unix_impl {
         ARENA_DONTDUMP.load(Ordering::Acquire)
     }
 
-    /// Returns `true` if the `16 KiB` `mmap` `KeyArena` is active and every one of its `16,384`
-    /// `AtomicU8` bytes currently reads `0u8`.
+    /// Returns `true` if every byte across the active `KeyArena` (`mmap` or fallback) currently reads `0u8`.
     #[must_use]
     pub fn all_arena_bytes_zero() -> bool {
         let _ = ensure_initialized();
-        let Some(bytes) = UnixMmapKeyArena::arena_bytes() else {
-            return false;
-        };
-        bytes.iter().all(|cell| cell.load(Ordering::SeqCst) == 0)
+        if let Some(bytes) = UnixMmapKeyArena::arena_bytes() {
+            bytes.iter().all(|cell| cell.load(Ordering::SeqCst) == 0)
+        } else {
+            let provider = active_key_arena();
+            (0..KEY_ARENA_SLOTS).all(|slot| provider.read_slot(slot) == [0u8; KEY_ARENA_SLOT_BYTES])
+        }
     }
 
-    /// Reads the raw `32 B` share currently stored in `slot_id` inside the `mmap` `KeyArena`.
+    /// Reads the raw `32 B` share currently stored in `slot_id` inside the active `KeyArena`.
     #[must_use]
     pub fn read_raw_slot_bytes(slot_id: usize) -> [u8; KEY_ARENA_SLOT_BYTES] {
         let _ = ensure_initialized();
-        UNIX_KEY_ARENA.read_slot(slot_id)
+        active_key_arena().read_slot(slot_id)
     }
 }
 

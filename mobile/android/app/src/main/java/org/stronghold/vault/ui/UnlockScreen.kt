@@ -1,5 +1,6 @@
 package org.stronghold.vault.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -75,7 +76,8 @@ fun UnlockScreen(
     onRequestBiometricPrompt: () -> Unit,
     onQuickDropNote: (title: String, body: String, tagsCsv: String) -> Unit,
     onQuickDropPickPhoto: () -> Unit,
-    onQuickDropPickFile: () -> Unit
+    onQuickDropPickFile: () -> Unit,
+    onDismissMessages: () -> Unit = {}
 ) {
     var passphrase by remember { mutableStateOf("") }
     var showPassphrase by remember { mutableStateOf(false) }
@@ -302,7 +304,10 @@ fun UnlockScreen(
 
         if (!transientMessage.isNullOrBlank()) {
             Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onDismissMessages() }
             ) {
                 Text(
                     text = transientMessage,
@@ -315,7 +320,10 @@ fun UnlockScreen(
 
         if (!errorMessage.isNullOrBlank()) {
             Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onDismissMessages() }
             ) {
                 Text(
                     text = errorMessage,

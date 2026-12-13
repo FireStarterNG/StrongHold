@@ -23,14 +23,13 @@ targets:
       - path: Sources/StrongHoldApp
       - path: PrivacyInfo.xcprivacy
         buildPhase: resources
-    info:
-      path: Info.plist
     settings:
       base:
+        INFOPLIST_FILE: Info.plist
         PRODUCT_BUNDLE_IDENTIFIER: org.stronghold.vault
         PRODUCT_NAME: StrongHold
-        MARKETING_VERSION: "0.2.4"
-        CURRENT_PROJECT_VERSION: "6"
+        MARKETING_VERSION: "0.2.5"
+        CURRENT_PROJECT_VERSION: "7"
         SWIFT_INCLUDE_PATHS: "$(PROJECT_DIR)/Sources/CStrongHoldFfi/include"
         HEADER_SEARCH_PATHS: "$(PROJECT_DIR)/Sources/CStrongHoldFfi/include"
         OTHER_LDFLAGS:

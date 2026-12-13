@@ -52,9 +52,15 @@ jobs:
       - name: Run unified verification gate (fmt, clippy, debug+release tests, iOS static, clean-room, Lean Audit.lean)
         env:
           CLEAN_ROOM_DENYLIST: ${{ secrets.CLEAN_ROOM_DENYLIST }}
-          CLEAN_ROOM_ALLOW_NO_DENYLIST: ${{ secrets.CLEAN_ROOM_DENYLIST == '' && '1' || '0' }}
+          CLEAN_ROOM_ALLOW_NO_DENYLIST: ${{ !startsWith(github.ref, 'refs/tags/v') && secrets.CLEAN_ROOM_DENYLIST == '' && '1' || '0' }}
           VERIFY_ALLOW_NOT_RUN: "android-unit,apk,ios-lib"
-        run: ./scripts/verify.sh --force
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/v* && -z "${CLEAN_ROOM_DENYLIST:-}" ]]; then
+            echo "::error::CLEAN_ROOM_DENYLIST secret is mandatory on release tags"
+            exit 1
+          fi
+          ./scripts/verify.sh --force
 
       - name: Upload generated VERIFY_STATUS.md
         if: always()
@@ -64,7 +70,7 @@ jobs:
           path: VERIFY_STATUS.md
 
   android-apk:
-    name: Android Signed Release APK (16 KiB Page-Aligned)
+    name: Android Unsigned + CI-Test-Signed APK (16 KiB & 100% Entry Equivalence)
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -97,69 +103,65 @@ jobs:
       - name: Install pinned cargo-ndk 4.1.2
         run: cargo install cargo-ndk --version 4.1.2 --locked
 
-      - name: Prepare & Build Signed Release APK (production keystore restricted strictly to refs/tags/v*)
-        env:
-          JKS_B64: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.STRONGHOLD_RELEASE_JKS_B64 || '' }}
-          KS_PASS: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.STRONGHOLD_KEYSTORE_PASSWORD || '' }}
-          KEY_ALIAS: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.STRONGHOLD_KEY_ALIAS || '' }}
-          KEY_PASS: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.STRONGHOLD_KEY_PASSWORD || '' }}
+      - name: Build Unsigned Release APK & Run JVM Unit Tests (Production Keystore Never Enters CI)
+        working-directory: mobile/android
         run: |
           set -euo pipefail
+          ./gradlew :app:clean testDebugUnitTest assembleRelease --no-build-cache --no-daemon
+          cp app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/stronghold-unsigned.apk"
+
+      - name: Out-of-Tree Ephemeral CI Alignment, Test Signing & 100% ZIP-Entry Equivalence Audit
+        env:
+          CLEAN_ROOM_DENYLIST: ${{ secrets.CLEAN_ROOM_DENYLIST }}
+          CLEAN_ROOM_ALLOW_NO_DENYLIST: ${{ !startsWith(github.ref, 'refs/tags/v') && secrets.CLEAN_ROOM_DENYLIST == '' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/v* && -z "${CLEAN_ROOM_DENYLIST:-}" ]]; then
+            echo "::error::CLEAN_ROOM_DENYLIST secret is mandatory on release tags"
+            exit 1
+          fi
           umask 077
           mkdir -p .signing dist
           cleanup_signing() { rm -rf .signing; }
           trap cleanup_signing EXIT
 
-          if [[ "$GITHUB_REF" == refs/tags/v* && -n "$JKS_B64" ]]; then
-            : "${KS_PASS:?Missing STRONGHOLD_KEYSTORE_PASSWORD}"
-            : "${KEY_ALIAS:?Missing STRONGHOLD_KEY_ALIAS}"
-            : "${KEY_PASS:?Missing STRONGHOLD_KEY_PASSWORD}"
-            printf '%s' "$JKS_B64" | base64 -d > .signing/stronghold-release.jks
-            export STRONGHOLD_KEYSTORE_PATH="$PWD/.signing/stronghold-release.jks"
-            export STRONGHOLD_KEYSTORE_PASSWORD="$KS_PASS"
-            export STRONGHOLD_KEY_ALIAS="$KEY_ALIAS"
-            export STRONGHOLD_KEY_PASSWORD="$KEY_PASS"
-            echo "CHECK_RELEASE_CERT=1" >> "$GITHUB_ENV"
-          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            echo "::error::Release signing secrets missing on tag $GITHUB_REF; refusing to mint a throwaway signing identity."
-            exit 1
-          else
-            EPH="$(openssl rand -hex 24)"
-            echo "::add-mask::$EPH"
-            keytool -genkeypair \
-              -keystore .signing/stronghold-release.jks \
-              -storetype PKCS12 \
-              -keyalg RSA -keysize 4096 -validity 2 \
-              -alias ci-ephemeral \
-              -storepass "$EPH" \
-              -keypass "$EPH" \
-              -dname "CN=CI Ephemeral Test Build (Not For Release)"
-            export STRONGHOLD_KEYSTORE_PATH="$PWD/.signing/stronghold-release.jks"
-            export STRONGHOLD_KEYSTORE_PASSWORD="$EPH"
-            export STRONGHOLD_KEY_ALIAS="ci-ephemeral"
-            export STRONGHOLD_KEY_PASSWORD="$EPH"
-            echo "CHECK_RELEASE_CERT=0" >> "$GITHUB_ENV"
-          fi
+          EPH="$(openssl rand -hex 24)"
+          echo "::add-mask::$EPH"
+          keytool -genkeypair \
+            -keystore .signing/ci-ephemeral.jks \
+            -storetype PKCS12 \
+            -keyalg RSA -keysize 4096 -validity 2 \
+            -alias ci-ephemeral \
+            -storepass "$EPH" \
+            -keypass "$EPH" \
+            -dname "CN=CI Ephemeral Test Build (Not For Release)"
 
-          (cd mobile/android && ./gradlew testDebugUnitTest assembleRelease --no-daemon)
-
-      - name: Audit APK (16 KiB ELF PT_LOAD, zipalign -P 16, exact 3-permission allowlist, cert pin, clean-room)
-        env:
-          CLEAN_ROOM_DENYLIST: ${{ secrets.CLEAN_ROOM_DENYLIST }}
-          CLEAN_ROOM_ALLOW_NO_DENYLIST: ${{ secrets.CLEAN_ROOM_DENYLIST == '' && '1' || '0' }}
-        run: |
           VER="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Cargo.toml | head -n 1)"
-          APK_SRC="mobile/android/app/build/outputs/apk/release/app-release.apk"
-          cp "$APK_SRC" "dist/stronghold-v${VER}.apk"
+          BT="$ANDROID_HOME/build-tools/36.0.0"
+          "$BT/zipalign" -f -P 16 4 "$RUNNER_TEMP/stronghold-unsigned.apk" "dist/stronghold-v${VER}-aligned.apk"
+          EPH_ENV="$EPH" "$BT/apksigner" sign \
+            --v1-signing-enabled false \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --ks .signing/ci-ephemeral.jks \
+            --ks-key-alias ci-ephemeral \
+            --ks-pass env:EPH_ENV \
+            --key-pass env:EPH_ENV \
+            --out "dist/stronghold-v${VER}.apk" \
+            "dist/stronghold-v${VER}-aligned.apk"
+          rm -f "dist/stronghold-v${VER}-aligned.apk"
           (cd dist && sha256sum "stronghold-v${VER}.apk" > "stronghold-v${VER}.apk.sha256")
-          ./scripts/check-apk.sh "dist/stronghold-v${VER}.apk"
+
+          CHECK_RELEASE_CERT=0 UNSIGNED_REFERENCE_APK="$RUNNER_TEMP/stronghold-unsigned.apk" \
+            ./scripts/check-apk.sh "dist/stronghold-v${VER}.apk"
           ./scripts/check-clean-room.sh
 
-      - name: Upload Android Release APK Artifact
+      - name: Upload Unsigned Reference & CI Test-Signed APK Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: stronghold-android-apk
+          name: stronghold-android-ci-apk
           path: |
+            mobile/android/app/build/outputs/apk/release/app-release-unsigned.apk
             dist/stronghold-v*.apk
             dist/stronghold-v*.apk.sha256
 
@@ -183,8 +185,10 @@ jobs:
           toolchain: "1.100.0"
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
+      - name: Install XcodeGen & ripgrep
+        run: |
+          brew install xcodegen
+          command -v rg >/dev/null 2>&1 || brew install ripgrep
 
       - name: Cross-Compile stronghold-ffi Static Libraries (iPhoneOS & Simulator)
         run: ./scripts/build-ios-dist.sh
@@ -216,6 +220,18 @@ jobs:
           (cd build && { ditto -c -k --sequesterRsrc --keepParent Payload "../../../dist/StrongHold-v${VER}.ipa" || zip -qry "../../../dist/StrongHold-v${VER}.ipa" Payload; })
           (cd ../../dist && shasum -a 256 "StrongHold-v${VER}.ipa" > "StrongHold-v${VER}.ipa.sha256")
 
+      - name: Clean-Room Audit Packaged iOS IPA & Static Archives
+        env:
+          CLEAN_ROOM_DENYLIST: ${{ secrets.CLEAN_ROOM_DENYLIST }}
+          CLEAN_ROOM_ALLOW_NO_DENYLIST: ${{ !startsWith(github.ref, 'refs/tags/v') && secrets.CLEAN_ROOM_DENYLIST == '' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/v* && -z "${CLEAN_ROOM_DENYLIST:-}" ]]; then
+            echo "::error::CLEAN_ROOM_DENYLIST secret is mandatory on release tags"
+            exit 1
+          fi
+          ./scripts/check-clean-room.sh
+
       - name: Verify iOS Simulator Build Compiles Cleanly
         run: |
           cd mobile/ios
@@ -235,28 +251,3 @@ jobs:
           path: |
             dist/StrongHold-v*.ipa
             dist/StrongHold-v*.ipa.sha256
-
-  publish-github-release:
-    name: Attach Binaries to Tagged Release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [minimum-rust, rust-and-lean4-verify, android-apk, ios-ipa]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - name: Download Android APK
-        uses: actions/download-artifact@v4
-        with:
-          name: stronghold-android-apk
-          path: release-assets
-
-      - name: Download iOS IPA
-        uses: actions/download-artifact@v4
-        with:
-          name: StrongHold-ios-ipa
-          path: release-assets
-
-      - name: Publish Release Assets
-        uses: softprops/action-gh-release@v2
-        with:
-          files: release-assets/*

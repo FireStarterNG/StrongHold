@@ -33,19 +33,33 @@ pub trait KeyArenaProvider: Send + Sync {
     fn allocate_slot(&self) -> Option<usize>;
     /// Atomically writes `share` into `slot_id`.
     fn write_slot(&self, slot_id: usize, share: &[u8; KEY_ARENA_SLOT_BYTES]);
+    /// Generation-tagged variant of [`Self::write_slot`] (defaulting to [`Self::write_slot`]).
+    fn write_slot_for_generation(
+        &self,
+        slot_id: usize,
+        share: &[u8; KEY_ARENA_SLOT_BYTES],
+        _generation: u64,
+    ) {
+        self.write_slot(slot_id, share);
+    }
     /// Atomically reads the current `32 B` share stored in `slot_id`.
     fn read_slot(&self, slot_id: usize) -> [u8; KEY_ARENA_SLOT_BYTES];
     /// Atomically zeroes `slot_id` and releases it for subsequent reuse.
     fn zeroize_and_free_slot(&self, slot_id: usize);
+    /// Generation-tagged variant of [`Self::zeroize_and_free_slot`] (defaulting to [`Self::zeroize_and_free_slot`]).
+    fn zeroize_and_free_slot_for_generation(&self, slot_id: usize, _generation: u64) {
+        self.zeroize_and_free_slot(slot_id);
+    }
     /// Atomically zeroes all `16,384` bytes across every slot (`zeroize_global_engine` / fatal signal).
     fn wipe_all_slots(&self);
 }
 
 /// Safe in-memory `[AtomicU8; 16384]` fallback arena used when `stronghold-core` runs standalone tests
-/// without `stronghold-ffi`'s `mmap`/`mlock` provider registered.
+/// without `stronghold-ffi`'s `mmap`/`mlock` provider registered (or when `mmap` falls back).
 pub struct AtomicFallbackKeyArena {
     bytes: [AtomicU8; KEY_ARENA_BYTES],
     bitmap: [AtomicU64; BITMAP_WORDS],
+    slot_generation: [AtomicU64; KEY_ARENA_SLOTS],
 }
 
 impl AtomicFallbackKeyArena {
@@ -54,7 +68,21 @@ impl AtomicFallbackKeyArena {
         Self {
             bytes: [const { AtomicU8::new(0) }; KEY_ARENA_BYTES],
             bitmap: [const { AtomicU64::new(0) }; BITMAP_WORDS],
+            slot_generation: [const { AtomicU64::new(u64::MAX) }; KEY_ARENA_SLOTS],
         }
+    }
+
+    fn wipe_signal_safe(&self) {
+        for gen_cell in &self.slot_generation {
+            gen_cell.store(u64::MAX, Ordering::SeqCst);
+        }
+        for cell in &self.bytes {
+            cell.store(0, Ordering::SeqCst);
+        }
+        for word in &self.bitmap {
+            word.store(0, Ordering::SeqCst);
+        }
+        compiler_fence(Ordering::SeqCst);
     }
 }
 
@@ -98,6 +126,24 @@ impl KeyArenaProvider for AtomicFallbackKeyArena {
         }
     }
 
+    fn write_slot_for_generation(
+        &self,
+        slot_id: usize,
+        share: &[u8; KEY_ARENA_SLOT_BYTES],
+        generation: u64,
+    ) {
+        if slot_id >= KEY_ARENA_SLOTS {
+            return;
+        }
+        if WIPES_IN_PROGRESS.load(Ordering::SeqCst) != 0
+            || WIPE_GENERATION.load(Ordering::SeqCst) != generation
+        {
+            return;
+        }
+        self.slot_generation[slot_id].store(generation, Ordering::SeqCst);
+        self.write_slot(slot_id, share);
+    }
+
     fn read_slot(&self, slot_id: usize) -> [u8; KEY_ARENA_SLOT_BYTES] {
         let mut out = [0u8; KEY_ARENA_SLOT_BYTES];
         if slot_id >= KEY_ARENA_SLOTS {
@@ -117,6 +163,7 @@ impl KeyArenaProvider for AtomicFallbackKeyArena {
         if slot_id >= KEY_ARENA_SLOTS {
             return;
         }
+        self.slot_generation[slot_id].store(u64::MAX, Ordering::SeqCst);
         let start = slot_id * KEY_ARENA_SLOT_BYTES;
         for cell in &self.bytes[start..start + KEY_ARENA_SLOT_BYTES] {
             cell.store(0, Ordering::SeqCst);
@@ -124,19 +171,56 @@ impl KeyArenaProvider for AtomicFallbackKeyArena {
         compiler_fence(Ordering::SeqCst);
         let word_idx = slot_id / 64;
         let bit = slot_id % 64;
-        self.bitmap[word_idx].fetch_and(!(1u64 << bit), Ordering::Release);
+        self.bitmap[word_idx].fetch_and(!(1u64 << bit), Ordering::SeqCst);
     }
 
-    fn wipe_all_slots(&self) {
-        for cell in &self.bytes {
+    fn zeroize_and_free_slot_for_generation(&self, slot_id: usize, generation: u64) {
+        if slot_id >= KEY_ARENA_SLOTS {
+            return;
+        }
+        if self.slot_generation[slot_id]
+            .compare_exchange(generation, u64::MAX, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let start = slot_id * KEY_ARENA_SLOT_BYTES;
+        for cell in &self.bytes[start..start + KEY_ARENA_SLOT_BYTES] {
             cell.store(0, Ordering::SeqCst);
         }
         compiler_fence(Ordering::SeqCst);
+        let word_idx = slot_id / 64;
+        let bit = slot_id % 64;
+        self.bitmap[word_idx].fetch_and(!(1u64 << bit), Ordering::SeqCst);
+    }
+
+    fn wipe_all_slots(&self) {
+        self.wipe_signal_safe();
     }
 }
 
 static FALLBACK_KEY_ARENA: AtomicFallbackKeyArena = AtomicFallbackKeyArena::new();
 static REGISTERED_KEY_ARENA: OnceLock<&'static dyn KeyArenaProvider> = OnceLock::new();
+static WIPE_GENERATION: AtomicU64 = AtomicU64::new(0);
+static WIPES_IN_PROGRESS: AtomicU64 = AtomicU64::new(0);
+
+/// Enters a `KeyArena` wipe critical section (`Ordering::SeqCst` only; async-signal-safe).
+pub fn begin_key_arena_wipe() {
+    WIPES_IN_PROGRESS.fetch_add(1, Ordering::SeqCst);
+    WIPE_GENERATION.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Exits a `KeyArena` wipe critical section (`Ordering::SeqCst` only; async-signal-safe).
+pub fn end_key_arena_wipe() {
+    WIPE_GENERATION.fetch_add(1, Ordering::SeqCst);
+    WIPES_IN_PROGRESS.fetch_sub(1, Ordering::SeqCst);
+}
+
+/// Zeroes all `AtomicU8` bytes and bitmap words of `FALLBACK_KEY_ARENA` using lock-free
+/// `Ordering::SeqCst` atomics only (`0` `OnceLock` or mutex calls; async-signal-safe).
+pub fn wipe_fallback_key_arena_signal_safe() {
+    FALLBACK_KEY_ARENA.wipe_signal_safe();
+}
 
 /// Registers the process-wide OS-backed [`KeyArenaProvider`] (e.g., `stronghold-ffi`'s `mlock` +
 /// `MADV_DONTDUMP` `mmap` arena). Idempotent if called more than once.
@@ -155,10 +239,12 @@ pub fn active_key_arena() -> &'static dyn KeyArenaProvider {
 
 /// Atomically zeroes all `16,384` bytes in the registered OS `KeyArena` (if any) and fallback arena.
 pub fn wipe_active_key_arena() {
+    begin_key_arena_wipe();
     if let Some(provider) = REGISTERED_KEY_ARENA.get() {
         provider.wipe_all_slots();
     }
     FALLBACK_KEY_ARENA.wipe_all_slots();
+    end_key_arena_wipe();
 }
 
 /// Heap-mask + `KeyArena`-share (`share = secret ^ mask`) wrapper protecting an active `32 B` symmetric key.
@@ -166,6 +252,7 @@ pub struct ArenaProtectedKey32 {
     provider: &'static dyn KeyArenaProvider,
     slot_id: usize,
     mask: [u8; KEY_ARENA_SLOT_BYTES],
+    generation: u64,
     freed: bool,
 }
 
@@ -174,9 +261,14 @@ impl ArenaProtectedKey32 {
     /// immediately zeroizing the input `secret` copy.
     ///
     /// # Errors
-    /// Returns [`CoreError`] on CSPRNG failure or if all `512` `KeyArena` slots are occupied.
+    /// Returns [`CoreError`] on CSPRNG failure, concurrent arena wipe, or if all `512` `KeyArena` slots are occupied.
     pub fn new(mut secret: [u8; KEY_ARENA_SLOT_BYTES]) -> Result<Self, CoreError> {
         let mut mask = [0u8; KEY_ARENA_SLOT_BYTES];
+        if WIPES_IN_PROGRESS.load(Ordering::SeqCst) != 0 {
+            secret.zeroize();
+            mask.zeroize();
+            return Err(CoreError::VaultLocked);
+        }
         let rng_res = OsCsprng.fill_bytes(&mut mask);
         if let Err(err) = rng_res {
             secret.zeroize();
@@ -194,16 +286,29 @@ impl ArenaProtectedKey32 {
         }
         secret.zeroize();
 
+        if WIPES_IN_PROGRESS.load(Ordering::SeqCst) != 0 {
+            mask.zeroize();
+            return Err(CoreError::VaultLocked);
+        }
+        let generation = WIPE_GENERATION.load(Ordering::SeqCst);
         let provider = active_key_arena();
         let Some(slot_id) = provider.allocate_slot() else {
             mask.zeroize();
             return Err(CoreError::InvalidInput("key_arena_exhausted"));
         };
-        provider.write_slot(slot_id, &share);
+        provider.write_slot_for_generation(slot_id, &share, generation);
+        if WIPES_IN_PROGRESS.load(Ordering::SeqCst) != 0
+            || WIPE_GENERATION.load(Ordering::SeqCst) != generation
+        {
+            provider.zeroize_and_free_slot_for_generation(slot_id, generation);
+            mask.zeroize();
+            return Err(CoreError::VaultLocked);
+        }
         Ok(Self {
             provider,
             slot_id,
             mask,
+            generation,
             freed: false,
         })
     }
@@ -211,7 +316,7 @@ impl ArenaProtectedKey32 {
     /// Splits an existing [`Key32`] into a heap mask and `KeyArena` slot share.
     ///
     /// # Errors
-    /// Returns [`CoreError`] on CSPRNG failure or if all `512` `KeyArena` slots are occupied.
+    /// Returns [`CoreError`] on CSPRNG failure, concurrent arena wipe, or if all `512` `KeyArena` slots are occupied.
     pub fn from_key32(key: &Key32) -> Result<Self, CoreError> {
         Self::new(*key.as_bytes())
     }
@@ -229,7 +334,17 @@ impl ArenaProtectedKey32 {
         if self.freed {
             return None;
         }
+        if WIPES_IN_PROGRESS.load(Ordering::SeqCst) != 0
+            || WIPE_GENERATION.load(Ordering::SeqCst) != self.generation
+        {
+            return None;
+        }
         let share = Zeroizing::new(self.provider.read_slot(self.slot_id));
+        if WIPES_IN_PROGRESS.load(Ordering::SeqCst) != 0
+            || WIPE_GENERATION.load(Ordering::SeqCst) != self.generation
+        {
+            return None;
+        }
         if bool::from(share.ct_eq(&[0u8; KEY_ARENA_SLOT_BYTES])) {
             return None;
         }
@@ -253,7 +368,8 @@ impl Zeroize for ArenaProtectedKey32 {
     fn zeroize(&mut self) {
         self.mask.zeroize();
         if !self.freed {
-            self.provider.zeroize_and_free_slot(self.slot_id);
+            self.provider
+                .zeroize_and_free_slot_for_generation(self.slot_id, self.generation);
             self.freed = true;
         }
     }
