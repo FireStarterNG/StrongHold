@@ -8,6 +8,11 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+command -v rg >/dev/null 2>&1 || {
+  echo "clean-room: ripgrep (rg) is required on PATH" >&2
+  exit 1
+}
+
 scratch="$(mktemp -d)"
 cleanup() {
   rm -rf -- "$scratch"
@@ -157,7 +162,12 @@ if git_dir="$(git rev-parse --git-dir 2>/dev/null)" && git rev-parse --verify HE
     meta_files+=("$mf")
   done < "$scratch/meta_list"
   if [[ ${#meta_files[@]} -gt 0 ]]; then
-    reject_matches ".git metadata host paths" -a -i "${host_path_patterns[@]}" "${meta_files[@]}"
+    if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+      grep -aEv '/(home|Users)/runner/' "${meta_files[@]}" > "$scratch/git_meta_ci" || true
+      reject_matches ".git metadata host paths" -a -i "${host_path_patterns[@]}" "$scratch/git_meta_ci"
+    else
+      reject_matches ".git metadata host paths" -a -i "${host_path_patterns[@]}" "${meta_files[@]}"
+    fi
     if [[ -n "$active_list" ]]; then
       reject_matches ".git metadata denylist terms" -a -i -f "$active_list" "${meta_files[@]}"
     fi

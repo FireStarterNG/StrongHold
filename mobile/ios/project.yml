@@ -13,6 +13,11 @@ settings:
     ENABLE_BITCODE: NO
     ENABLE_USER_SCRIPT_SANDBOXING: NO
     DEAD_CODE_STRIPPING: YES
+    DEBUG_INFORMATION_FORMAT: "dwarf-with-dsym"
+    DEPLOYMENT_POSTPROCESSING: YES
+    STRIP_INSTALLED_PRODUCT: YES
+    COPY_PHASE_STRIP: YES
+    STRIP_STYLE: "non-global"
 
 targets:
   StrongHold:
@@ -32,7 +37,30 @@ targets:
         CURRENT_PROJECT_VERSION: "7"
         SWIFT_INCLUDE_PATHS: "$(PROJECT_DIR)/Sources/CStrongHoldFfi/include"
         HEADER_SEARCH_PATHS: "$(PROJECT_DIR)/Sources/CStrongHoldFfi/include"
+        OTHER_SWIFT_FLAGS:
+          - "-file-prefix-map"
+          - "$(PROJECT_DIR)/../..=/stronghold"
+          - "-file-prefix-map"
+          - "$(HOME)=/builder"
+          - "-file-prefix-map"
+          - "/Users=/users"
+          - "-file-prefix-map"
+          - "/private/var/folders=/tmp/build"
+          - "-debug-prefix-map"
+          - "$(PROJECT_DIR)/../..=/stronghold"
+          - "-debug-prefix-map"
+          - "$(HOME)=/builder"
+          - "-debug-prefix-map"
+          - "/Users=/users"
+          - "-debug-prefix-map"
+          - "/private/var/folders=/tmp/build"
+        OTHER_CFLAGS:
+          - "-ffile-prefix-map=$(PROJECT_DIR)/../..=/stronghold"
+          - "-ffile-prefix-map=$(HOME)=/builder"
+          - "-ffile-prefix-map=/Users=/users"
+          - "-ffile-prefix-map=/private/var/folders=/tmp/build"
         OTHER_LDFLAGS:
+          - "-Wl,-oso_prefix,$(HOME)/"
           - "-L$(PROJECT_DIR)/../../dist/ios/$(PLATFORM_NAME)"
           - "-L$(PROJECT_DIR)/../../dist/ios"
           - "-lstronghold_ffi"
